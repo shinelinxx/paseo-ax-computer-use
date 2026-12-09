@@ -424,14 +424,14 @@ function PreferencesPanel({
         <SettingsCard>
           <SettingsSwitch
             label="Enable AX Computer Use"
-            hint="Master switch for injecting the ax-computer-use MCP server."
+            hint="Master switch for injecting the 4 ax_* tools into Paseo agent sessions."
             value={values.enabled}
             onValueChange={(value) => edit("enabled", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
             label="Inject into All Interactive Agents"
-            hint="Attach ax-computer-use stdio MCP server to MCP-capable interactive agents on open."
+            hint="Register ax_list_apps, ax_snapshot, ax_action, and ax_screenshot on all interactive Paseo agents (Antigravity, Codex, Claude, OpenCode) on open."
             value={values.injectIntoAllAgents}
             onValueChange={(value) => edit("injectIntoAllAgents", value)}
             disabled={settings.saving}

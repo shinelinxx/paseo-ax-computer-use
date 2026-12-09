@@ -1,8 +1,6 @@
-import fs from "node:fs";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createAxAgentTools } from "./server/agent-tools";
 import { runDiagnosticsCheck, runRebuildBinary } from "./server/diagnostics";
-import { resolveAxHelperBinary, resolveMcpServerPath, resolvePluginRoot } from "./server/paths";
-import { normalizeCsvEnv } from "./server/security";
 import { diagnosticsCheckRpc, rebuildBinaryRpc } from "./shared/rpc";
 import { axSettings } from "./shared/settings";
 
@@ -14,11 +12,6 @@ const AX_SKILL_PROMPT = [
   "3. Closed-loop verification: inspect ax_action's verified, changedFields, before/after state, focusPreserved, and mousePreserved; re-run ax_snapshot if the UI changed.",
   "4. Strict security blacklist: never attempt to control terminals, password managers, Keychain/Passwords, system auth dialogs, or user-blocked apps. If Accessibility or Screen Recording permission is denied, instruct the user clearly to grant it in macOS System Settings -> Privacy & Security.",
 ].join("\n");
-
-interface OpenRequestCapabilities {
-  mcpServers?: boolean;
-  appendSystemPrompt?: boolean;
-}
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(axSettings);
@@ -47,43 +40,14 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
-    const capabilities = (request as { capabilities?: OpenRequestCapabilities }).capabilities;
-    const supportsMcp = capabilities?.mcpServers !== false;
-    const supportsPrompt = capabilities?.appendSystemPrompt !== false;
-
-    const pluginRoot = resolvePluginRoot();
-    const mcpServerPath = resolveMcpServerPath(pluginRoot);
-    const mcpServerAvailable = supportsMcp && fs.existsSync(mcpServerPath);
-
-    let nextMcpServers = request.mcpServers;
-    let changed = false;
-
-    if (mcpServerAvailable) {
-      const resolvedBinary = resolveAxHelperBinary(pluginRoot);
-      const env: Record<string, string> = {
-        PASEO_AX_HELPER_BIN: resolvedBinary.path,
-        PASEO_AX_EXTRA_BLOCKED_BUNDLES: normalizeCsvEnv(values.extraBlockedBundleIds),
-        PASEO_AX_EXTRA_BLOCKED_NAMES: normalizeCsvEnv(values.extraBlockedNames),
-        PASEO_AX_REQUIRE_SNAPSHOT: String(values.requireSnapshotBeforeAction),
-        PASEO_AX_MAX_WIDTH: String(values.defaultMaxWidth),
-        PASEO_AX_JPEG_QUALITY: String(values.defaultJpegQuality),
-        PASEO_AX_VERIFY_DELAY_MS: String(values.defaultVerifyDelayMs),
-      };
-
-      nextMcpServers = {
-        ...request.mcpServers,
-        "ax-computer-use": {
-          type: "stdio",
-          command: process.execPath,
-          args: [mcpServerPath],
-          env,
-        },
-      };
-      changed = true;
-    }
+    const existingTools = Array.isArray(request.tools) ? request.tools : [];
+    const existingNames = new Set(existingTools.map((tool) => tool.name));
+    const toolsToAdd = createAxAgentTools(values).filter((tool) => !existingNames.has(tool.name));
+    const nextTools = toolsToAdd.length > 0 ? [...existingTools, ...toolsToAdd] : existingTools;
+    let changed = toolsToAdd.length > 0;
 
     let nextAppendSystemPrompt = request.appendSystemPrompt;
-    if (values.appendSkillPrompt && supportsPrompt) {
+    if (values.appendSkillPrompt) {
       const existing = request.appendSystemPrompt ?? [];
       const alreadyInjected = existing.some((entry) => entry.includes(AX_PROMPT_MARKER));
       if (!alreadyInjected) {
@@ -98,7 +62,7 @@ export default function contribute(server: PluginServerContext) {
 
     return {
       ...request,
-      mcpServers: nextMcpServers,
+      tools: nextTools,
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
   });

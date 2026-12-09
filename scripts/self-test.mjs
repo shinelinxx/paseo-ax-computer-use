@@ -713,14 +713,32 @@ async function main() {
               `Background Calculator launch stole focus (${focusBeforeCalc.app} -> ${focusAfterCalc.app})`
             );
 
-            const btn7 = findCalcButton(calcSnap.elements, ["7", "seven"]);
-            const btnPlus = findCalcButton(calcSnap.elements, ["+", "add", "plus", "加"]);
-            const btn5 = findCalcButton(calcSnap.elements, ["5", "five"]);
-            const btnEq = findCalcButton(calcSnap.elements, ["=", "equals", "equal", "等于"]);
+            const calcSequence = [
+              ["7", "seven"],
+              ["+", "add", "plus", "加"],
+              ["5", "five"],
+              ["=", "equals", "equal", "等于"],
+            ];
+            const hasFullSequence = calcSequence.every((pats) => Boolean(findCalcButton(calcSnap.elements, pats)));
 
-            if (btn7 && btnPlus && btn5 && btnEq) {
+            if (hasFullSequence) {
               let sawDelta = false;
-              for (const btn of [btn7, btnPlus, btn5, btnEq]) {
+              let currentCalcSnap = calcSnap;
+              for (let stepIdx = 0; stepIdx < calcSequence.length; stepIdx += 1) {
+                if (stepIdx > 0) {
+                  const refreshed = await runAxHelper([
+                    "snapshot",
+                    "--pid",
+                    String(state.calcPid),
+                    "--max-depth",
+                    "12",
+                  ]);
+                  if (refreshed.code === 0 && refreshed.json?.ok) {
+                    currentCalcSnap = refreshed.json;
+                  }
+                }
+                const btn = findCalcButton(currentCalcSnap.elements, calcSequence[stepIdx]);
+                assert(btn, `Calculator button not found for step ${stepIdx + 1} (${calcSequence[stepIdx].join("/")})`);
                 const pressRes = await runAxHelper([
                   "action",
                   "--pid",
@@ -747,6 +765,7 @@ async function main() {
               }
               pressSummary = `press(Calculator 7+5= OK, delta=${sawDelta})`;
             } else {
+              const btn7 = findCalcButton(calcSnap.elements, ["7", "seven"]);
               const fallbackBtn = btn7 ?? calcSnap.elements.find((e) => isSafePressableButton(e));
               assert(fallbackBtn, "No safe AXButton found in Calculator");
               const pressRes = await runAxHelper([

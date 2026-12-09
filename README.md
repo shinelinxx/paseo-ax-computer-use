@@ -160,9 +160,11 @@ export PASEO_AX_EXTRA_BLOCKED_NAMES="alipay,corporate-vpn"
 
 ## 独立 MCP 接入配置 (Standalone MCP Registration)
 
-在 **Paseo** 中安装本插件后，MCP Server 与操作规范会自动注入会话，无需额外配置。若要在其他 AI 客户端中复用本 MCP，请将下方 `<PLUGIN_DIR>` 替换为本仓库绝对路径（例如 `/Users/shinelin/.local/share/paseo-plugins/paseo-ax-computer-use`）。
+在 **Paseo** 中安装本插件后，4 个 `ax_*` 工具（通过 Paseo `defineAgentTool` 桥接，零配置兼容 Antigravity / Codex / Claude Code / OpenCode）与操作规范会自动注入会话，无需额外配置。若要在独立外部 AI 客户端中复用标准 stdio MCP（`mcp/server.mjs`），请将下方 `<PLUGIN_DIR>` 替换为本仓库绝对路径（例如 `/Users/<your-user>/.local/share/paseo-plugins/paseo-ax-computer-use`）。
 
-### Antigravity (`~/.gemini/antigravity/mcp_config.json`)
+### Antigravity CLI (`~/.gemini/config/mcp_config.json`)
+
+> 若使用独立 Antigravity Desktop，配置路径通常为 `~/.gemini/antigravity/mcp_config.json`。
 
 ```json
 {
