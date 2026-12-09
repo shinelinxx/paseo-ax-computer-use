@@ -11,6 +11,7 @@
   },
   "files": [
     "LICENSE",
+    "assets/",
     "paseo-plugin.json",
     "OVERVIEW.md",
     "SKILL.md",

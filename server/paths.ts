@@ -111,6 +111,24 @@ export function getCachedAxHelperBinary(): ResolvedBinary {
   return resolved;
 }
 
+export function resolveNodeCommand(): { command: string; extraEnv?: Record<string, string> } {
+  const execBase = path.basename(process.execPath).toLowerCase();
+  if (execBase === "node" || execBase === "node.exe") {
+    return { command: process.execPath };
+  }
+  const candidates = [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  ];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) {
+      return { command: candidate };
+    }
+  }
+  return { command: "node" };
+}
+
 export function resolveMcpServerPath(pluginRoot = resolvePluginRoot()): string {
   return path.join(pluginRoot, "mcp", "server.mjs");
 }

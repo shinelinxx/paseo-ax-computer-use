@@ -2,7 +2,10 @@
   "id": "paseo-ax-computer-use",
   "name": "AX Computer Use",
   "description": "Background macOS Accessibility & Window Capture MCP for Paseo agents without stealing mouse or focus.",
-  "media": [],
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hero-en.png"
+  ],
   "requirements": {
     "paseo": ">=0.20.2"
   },
@@ -12,7 +15,10 @@
   "translations": {
     "zh-CN": {
       "name": "AX 后台电脑操控",
-      "description": "基于 macOS 无障碍树与后台窗口截图的跨模型 MCP 插件，不抢占鼠标和前台焦点。"
+      "description": "基于 macOS 无障碍树与后台窗口截图的跨模型 MCP 插件，不抢占鼠标和前台焦点。",
+      "media": [
+        "assets/hero-zh-CN.png"
+      ]
     }
   }
 }
