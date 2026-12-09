@@ -59,7 +59,7 @@ flowchart LR
 - **操作系统**：macOS（支持 Apple Silicon 与 Intel）
 - **Swift 编译器**：Xcode Command Line Tools（`xcode-select --install`，提供 `swiftc`）
 - **Node.js**：Node.js >= 18 与 `npm`
-- **Paseo**：Paseo Daemon `>= 0.20.2`（若仅作独立 MCP 使用，则无需 Paseo）
+- **Paseo**：Paseo Daemon `>= 0.20.0`（若仅作独立 MCP 使用，则无需 Paseo）
 
 ---
 
