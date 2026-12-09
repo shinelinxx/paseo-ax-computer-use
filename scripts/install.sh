@@ -96,7 +96,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 if ! command -v paseo >/dev/null 2>&1; then
-  fail "paseo CLI not found in PATH. Install or enable Paseo >= 0.20.0 first."
+  fail "paseo CLI not found in PATH. Install or enable Paseo >= 0.18.0 first."
 fi
 
 echo "  OS:     $(sw_vers -productName) $(sw_vers -productVersion) ($(uname -m))"

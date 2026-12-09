@@ -14,7 +14,7 @@ The plugin compiles a local Swift helper (`native/ax-helper.swift` -> `bin/ax-he
 ## Setup and requirements
 
 - **Operating system**: macOS (Apple Silicon or Intel) with Xcode Command Line Tools (`swiftc`) available to compile the native Swift helper.
-- **Paseo daemon**: version `>= 0.20.0` with plugins enabled.
+- **Paseo daemon**: version `>= 0.18.0` with plugins enabled.
 - **Accessibility permission**: open System Settings -> Privacy & Security -> Accessibility and enable Paseo (or the terminal hosting the Paseo daemon). Required for `ax_snapshot` and `ax_action`.
 - **Screen Recording permission**: open System Settings -> Privacy & Security -> Screen Recording, enable Paseo (or the terminal hosting the daemon), and restart the host process. Required for `ax_screenshot`.
 - **Plugin settings**: open Settings -> Plugins -> AX Computer Use (or the Command Center entry) to check binary and permission diagnostics, trigger a binary rebuild, toggle automatic agent injection, enforce read-before-act snapshot checks, adjust screenshot defaults (`defaultMaxWidth`, `defaultJpegQuality`, `defaultVerifyDelayMs`), or extend the blocked app list.

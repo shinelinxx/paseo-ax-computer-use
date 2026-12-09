@@ -7,7 +7,7 @@
     "assets/hero-en.png"
   ],
   "requirements": {
-    "paseo": ">=0.20.0"
+    "paseo": ">=0.18.0"
   },
   "build": [
     ["bash", "./scripts/build-swift.sh"]
