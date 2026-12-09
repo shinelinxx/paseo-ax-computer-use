@@ -22,6 +22,7 @@ import {
   type AxSettings,
   type AxSettingsSchema,
 } from "../shared/settings";
+import { useAxTranslation } from "./i18n";
 
 type ReadySettings = Extract<SettingsState<AxSettingsSchema>, { status: "ready" }>;
 
@@ -90,6 +91,7 @@ function StatusBadge({
 }
 
 export function AxSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
+  const { t } = useAxTranslation();
   const settings = useSettings(axSettings);
   const gap = layout.compact ? 16 : 24;
 
@@ -100,23 +102,27 @@ export function AxSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
       {settings.status === "ready" ? (
         <PreferencesPanel key={host.id} hostId={host.id} settings={settings} gap={gap} />
       ) : (
-        <SettingsSection title="AX Computer Use Settings">
+        <SettingsSection title={t("settings.fallbackSectionTitle")}>
           <SettingsCard>
             {settings.status === "loading" ? (
-              <SettingsRow label="Loading host settings..." />
+              <SettingsRow label={t("settings.loading")} />
             ) : (
               <SettingsAction
                 label={
                   settings.status === "invalid"
-                    ? "Saved settings are invalid"
-                    : "Unable to load host settings"
+                    ? t("settings.invalidLabel")
+                    : t("settings.loadErrorLabel")
                 }
                 hint={
                   settings.status === "invalid"
-                    ? "Reset to default settings to restore AX Computer Use configuration."
+                    ? t("settings.invalidHint")
                     : undefined
                 }
-                actionLabel={settings.status === "invalid" ? "Reset defaults" : "Retry"}
+                actionLabel={
+                  settings.status === "invalid"
+                    ? t("settings.resetDefaults")
+                    : t("settings.retry")
+                }
                 onPress={
                   settings.status === "invalid"
                     ? () => void settings.reset()
@@ -142,6 +148,7 @@ function DiagnosticsPanel({
   theme: PluginSurfaceProps["theme"];
   layout: PluginSurfaceProps["layout"];
 }) {
+  const { t } = useAxTranslation();
   const checkDiagnostics = useRpc(diagnosticsCheckRpc);
   const rebuildBinary = useRpc(rebuildBinaryRpc);
 
@@ -166,28 +173,30 @@ function DiagnosticsPanel({
   const axGranted = Boolean(data?.permissions.accessibility);
   const srGranted = Boolean(data?.permissions.screenRecording);
 
+  const osLabel = data?.osVersion ?? data?.platform ?? "";
+
   return (
-    <SettingsSection title="Runtime & Permission Diagnostics">
+    <SettingsSection title={t("diagnostics.sectionTitle")}>
       <SettingsCard>
         <SettingsRow
-          label="Swift Helper Binary (ax-helper)"
+          label={t("diagnostics.binaryLabel")}
           hint={
             data
               ? `${data.binaryPath} (${data.binarySource})`
               : diagnosticsQuery.isPending
-                ? "Checking binary status..."
-                : "Diagnostics RPC failed"
+                ? t("diagnostics.binaryChecking")
+                : t("diagnostics.binaryFailed")
           }
         >
           <StatusBadge
             label={
               diagnosticsQuery.isPending
-                ? "Checking"
+                ? t("badge.checking")
                 : diagFailed
-                  ? "Error"
+                  ? t("badge.error")
                   : binaryReady
-                    ? "Ready"
-                    : "Missing"
+                    ? t("badge.ready")
+                    : t("badge.missing")
             }
             tone={
               diagnosticsQuery.isPending
@@ -203,18 +212,18 @@ function DiagnosticsPanel({
         </SettingsRow>
 
         <SettingsRow
-          label="macOS Accessibility Permission"
-          hint="Required for ax_snapshot and ax_action background UI tree control."
+          label={t("diagnostics.axPermissionLabel")}
+          hint={t("diagnostics.axPermissionHint")}
         >
           <StatusBadge
             label={
               diagnosticsQuery.isPending
-                ? "Checking"
+                ? t("badge.checking")
                 : diagFailed
-                  ? "Unknown"
+                  ? t("badge.unknown")
                   : axGranted
-                    ? "Granted"
-                    : "Not Granted"
+                    ? t("badge.granted")
+                    : t("badge.notGranted")
             }
             tone={
               diagnosticsQuery.isPending || diagFailed
@@ -228,18 +237,18 @@ function DiagnosticsPanel({
         </SettingsRow>
 
         <SettingsRow
-          label="macOS Screen Recording Permission"
-          hint="Required for ax_screenshot background window capture (ScreenCaptureKit)."
+          label={t("diagnostics.srPermissionLabel")}
+          hint={t("diagnostics.srPermissionHint")}
         >
           <StatusBadge
             label={
               diagnosticsQuery.isPending
-                ? "Checking"
+                ? t("badge.checking")
                 : diagFailed
-                  ? "Unknown"
+                  ? t("badge.unknown")
                   : srGranted
-                    ? "Granted"
-                    : "Not Granted"
+                    ? t("badge.granted")
+                    : t("badge.notGranted")
             }
             tone={
               diagnosticsQuery.isPending || diagFailed
@@ -253,11 +262,16 @@ function DiagnosticsPanel({
         </SettingsRow>
 
         <SettingsRow
-          label="Detected Applications"
+          label={t("diagnostics.detectedAppsLabel")}
           hint={
             data
-              ? `${data.osVersion ?? data.platform}${data.frontmostApp ? ` · Frontmost: ${data.frontmostApp}` : ""}`
-              : "Waiting for diagnostics..."
+              ? data.frontmostApp
+                ? t("diagnostics.detectedAppsFrontmost", {
+                    os: osLabel,
+                    app: data.frontmostApp,
+                  })
+                : osLabel
+              : t("diagnostics.detectedAppsWaiting")
           }
         >
           <Text
@@ -268,24 +282,27 @@ function DiagnosticsPanel({
             }}
           >
             {data
-              ? `${data.visibleAppCount} visible / ${data.blockedAppCount} blocked`
+              ? t("diagnostics.detectedAppsCount", {
+                  visible: data.visibleAppCount,
+                  blocked: data.blockedAppCount,
+                })
               : "—"}
           </Text>
         </SettingsRow>
 
         <SettingsRow
-          label="MCP Server Script"
+          label={t("diagnostics.mcpServerLabel")}
           hint={data?.mcpServerPath ?? "mcp/server.mjs"}
         >
           <StatusBadge
             label={
               diagnosticsQuery.isPending
-                ? "Checking"
+                ? t("badge.checking")
                 : diagFailed
-                  ? "Unknown"
+                  ? t("badge.unknown")
                   : data?.mcpServerExists
-                    ? "Ready"
-                    : "Missing"
+                    ? t("badge.ready")
+                    : t("badge.missing")
             }
             tone={
               diagnosticsQuery.isPending || diagFailed
@@ -326,24 +343,32 @@ function DiagnosticsPanel({
             ) : null}
             {diagnosticsQuery.isError ? (
               <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-                Failed to query daemon diagnostics RPC.
+                {t("diagnostics.rpcError")}
               </Text>
             ) : null}
           </View>
         )}
 
         <SettingsAction
-          label="Re-check Permissions & Status"
-          hint="Run check-permissions and list-apps against the local daemon host."
-          actionLabel={diagnosticsQuery.isFetching ? "Checking..." : "Re-check"}
+          label={t("diagnostics.recheckLabel")}
+          hint={t("diagnostics.recheckHint")}
+          actionLabel={
+            diagnosticsQuery.isFetching
+              ? t("diagnostics.recheckBusy")
+              : t("diagnostics.recheckAction")
+          }
           disabled={busy}
           onPress={() => void diagnosticsQuery.refetch()}
         />
 
         <SettingsAction
-          label="Rebuild Swift Binary"
-          hint="Recompile native/ax-helper.swift via scripts/build-swift.sh --force."
-          actionLabel={rebuildMutation.isPending ? "Building..." : "Rebuild Binary"}
+          label={t("diagnostics.rebuildLabel")}
+          hint={t("diagnostics.rebuildHint")}
+          actionLabel={
+            rebuildMutation.isPending
+              ? t("diagnostics.rebuildBusy")
+              : t("diagnostics.rebuildAction")
+          }
           disabled={busy}
           onPress={() => rebuildMutation.mutate()}
         />
@@ -375,15 +400,15 @@ function DiagnosticsPanel({
               }}
             >
               {!rebuildMutation.isError && rebuildMutation.data?.ok
-                ? "Rebuild succeeded"
-                : "Rebuild failed"}
+                ? t("diagnostics.rebuildSucceeded")
+                : t("diagnostics.rebuildFailed")}
             </Text>
             <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {(
                 rebuildMutation.isError
                   ? rebuildMutation.error instanceof Error
                     ? rebuildMutation.error.message
-                    : "Rebuild RPC failed or timed out."
+                    : t("diagnostics.rebuildRpcError")
                   : (rebuildMutation.data?.output ?? "")
               ).slice(0, 2000)}
             </Text>
@@ -403,6 +428,7 @@ function PreferencesPanel({
   settings: ReadySettings;
   gap: number;
 }) {
+  const { t } = useAxTranslation();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<{ values: SettingsDraft; revision: string } | null>(null);
   const [formKey, setFormKey] = useState(0);
@@ -461,46 +487,46 @@ function PreferencesPanel({
 
   return (
     <View style={{ gap }}>
-      <SettingsSection title="MCP Injection & Discipline">
+      <SettingsSection title={t("settings.injectionSectionTitle")}>
         <SettingsCard>
           <SettingsSwitch
-            label="Enable AX Computer Use"
-            hint="Master switch for injecting the 4 ax_* tools into Paseo agent sessions."
+            label={t("settings.enabledLabel")}
+            hint={t("settings.enabledHint")}
             value={values.enabled}
             onValueChange={(value) => edit("enabled", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="Inject into All Interactive Agents"
-            hint="Register ax_list_apps, ax_snapshot, ax_action, and ax_screenshot on all interactive Paseo agents (Antigravity, Codex, Claude, OpenCode) on open."
+            label={t("settings.injectAllLabel")}
+            hint={t("settings.injectAllHint")}
             value={values.injectIntoAllAgents}
             onValueChange={(value) => edit("injectIntoAllAgents", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="Append Operating Rules to System Prompt"
-            hint="Remind agents to follow read-before-act, semantic-first, and security blocklist rules."
+            label={t("settings.appendPromptLabel")}
+            hint={t("settings.appendPromptHint")}
             value={values.appendSkillPrompt}
             onValueChange={(value) => edit("appendSkillPrompt", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="Require Snapshot Before Action"
-            hint="Reject ax_action until ax_snapshot(pid) has been called within the last 120 seconds."
+            label={t("settings.requireSnapshotLabel")}
+            hint={t("settings.requireSnapshotHint")}
             value={values.requireSnapshotBeforeAction}
             onValueChange={(value) => edit("requireSnapshotBeforeAction", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="Require Screenshot Before Virtual Pointer"
-            hint="Reject coordinate-based ax_virtual_input actions until ax_screenshot(pid) has been captured within 120 seconds."
+            label={t("settings.requireScreenshotLabel")}
+            hint={t("settings.requireScreenshotHint")}
             value={values.requireScreenshotBeforeVirtualInput}
             onValueChange={(value) => edit("requireScreenshotBeforeVirtualInput", value)}
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="Show Virtual Cursor Overlay"
-            hint="Render a click-through floating virtual pointer & click ripple on visible windows during ax_virtual_input (never moves physical mouse)."
+            label={t("settings.showVirtualCursorLabel")}
+            hint={t("settings.showVirtualCursorHint")}
             value={values.showVirtualCursor}
             onValueChange={(value) => edit("showVirtualCursor", value)}
             disabled={settings.saving}
@@ -508,79 +534,83 @@ function PreferencesPanel({
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Security Blocklist">
+      <SettingsSection title={t("settings.blocklistSectionTitle")}>
         <SettingsCard>
           <SettingsInput
             key={`extraBundles:${key}`}
-            label="Extra Blocked Bundle IDs"
-            hint="Comma-separated macOS bundle IDs added on top of built-in terminal/password-manager protection."
+            label={t("settings.extraBundlesLabel")}
+            hint={t("settings.extraBundlesHint")}
             initialValue={values.extraBlockedBundleIds}
-            placeholder="e.g. com.example.banking, com.example.vault"
+            placeholder={t("settings.extraBundlesPlaceholder")}
             onChangeText={(value) => edit("extraBlockedBundleIds", value)}
             disabled={settings.saving}
           />
           <SettingsInput
             key={`extraNames:${key}`}
-            label="Extra Blocked App Name Keywords"
-            hint="Comma-separated case-insensitive keywords matched against application names."
+            label={t("settings.extraNamesLabel")}
+            hint={t("settings.extraNamesHint")}
             initialValue={values.extraBlockedNames}
-            placeholder="e.g. Banking, Authenticator"
+            placeholder={t("settings.extraNamesPlaceholder")}
             onChangeText={(value) => edit("extraBlockedNames", value)}
             disabled={settings.saving}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Capture & Verification Defaults">
+      <SettingsSection title={t("settings.defaultsSectionTitle")}>
         <SettingsCard>
           <SettingsInput
             key={`maxWidth:${key}`}
-            label="Default Screenshot Max Width (px)"
-            hint="Integer between 320 and 2560 (default 1280)."
+            label={t("settings.maxWidthLabel")}
+            hint={t("settings.maxWidthHint")}
             initialValue={values.defaultMaxWidth}
             placeholder="1280"
             onChangeText={(value) => edit("defaultMaxWidth", value)}
-            error={issues.defaultMaxWidth && "Enter an integer between 320 and 2560."}
+            error={issues.defaultMaxWidth && t("settings.maxWidthError")}
             disabled={settings.saving}
           />
           <SettingsInput
             key={`jpegQuality:${key}`}
-            label="Default JPEG Quality"
-            hint="Number between 0.2 and 1.0 (default 0.72)."
+            label={t("settings.jpegQualityLabel")}
+            hint={t("settings.jpegQualityHint")}
             initialValue={values.defaultJpegQuality}
             placeholder="0.72"
             onChangeText={(value) => edit("defaultJpegQuality", value)}
-            error={issues.defaultJpegQuality && "Enter a number between 0.2 and 1.0."}
+            error={issues.defaultJpegQuality && t("settings.jpegQualityError")}
             disabled={settings.saving}
           />
           <SettingsInput
             key={`verifyDelayMs:${key}`}
-            label="Post-Action Verify Delay (ms)"
-            hint="Integer between 0 and 3000 ms before reading post-action AX state (default 150)."
+            label={t("settings.verifyDelayLabel")}
+            hint={t("settings.verifyDelayHint")}
             initialValue={values.defaultVerifyDelayMs}
             placeholder="150"
             onChangeText={(value) => edit("defaultVerifyDelayMs", value)}
-            error={issues.defaultVerifyDelayMs && "Enter an integer between 0 and 3000."}
+            error={issues.defaultVerifyDelayMs && t("settings.verifyDelayError")}
             disabled={settings.saving}
           />
 
           <SettingsAction
-            label="Save Settings"
-            hint="Changes apply the next time an agent session opens or reloads."
-            actionLabel={settings.saving ? "Saving..." : "Save"}
+            label={t("settings.saveLabel")}
+            hint={t("settings.saveHint")}
+            actionLabel={
+              settings.saving
+                ? t("settings.savingAction")
+                : t("settings.saveAction")
+            }
             disabled={!dirty || !parsed.success || conflict || settings.saving}
             onPress={() => void save()}
             error={
               conflict
-                ? "Settings changed in another client. Reload before editing."
+                ? t("settings.conflictError")
                 : settings.saveError
             }
           />
 
           {(dirty || conflict || settings.saveError) && (
             <SettingsAction
-              label="Discard Unsaved Changes"
-              actionLabel="Discard"
+              label={t("settings.discardLabel")}
+              actionLabel={t("settings.discardAction")}
               onPress={discard}
               disabled={settings.saving}
             />
