@@ -316,6 +316,7 @@ const state = {
   textEditWasRunning: false,
   textEditPid: null,
   textEditWindowIndex: 0,
+  textEditWindowId: null,
   textEditTmpFile: null,
   textEditTmpBase: null,
   textAreaIndex: null,
@@ -606,6 +607,9 @@ async function main() {
         );
         assert(snapshotJson.focusPreserved === true, "snapshot reported focusPreserved !== true");
         assert(snapshotJson.mousePreserved === true, "snapshot reported mousePreserved !== true");
+        assert(typeof snapshotJson.windowId === "number" && snapshotJson.windowId > 0, "snapshot missing valid windowId");
+        assert(typeof snapshotJson.contentInteractiveCount === "number", "snapshot missing contentInteractiveCount");
+        state.textEditWindowId = snapshotJson.windowId;
 
         const textArea = snapshotJson.elements.find(
           (e) => e.role === "AXTextArea" && e.settableValue === true
@@ -616,7 +620,7 @@ async function main() {
         const scrollArea = snapshotJson.elements.find((e) => e.role === "AXScrollArea");
         state.scrollAreaIndex = scrollArea ? scrollArea.index : textArea.index;
 
-        return `pid=${state.textEditPid} win=${state.textEditWindowIndex} nodes=${snapshotJson.interactiveCount} AXTextArea=#${state.textAreaIndex} AXScrollArea=${scrollArea ? "#" + scrollArea.index : "ancestor"} focusPreserved=true mousePreserved=true`;
+        return `pid=${state.textEditPid} win=${state.textEditWindowIndex} wid=${state.textEditWindowId} nodes=${snapshotJson.interactiveCount}(content=${snapshotJson.contentInteractiveCount}) AXTextArea=#${state.textAreaIndex} focus/mouse preserved`;
       },
       { skipIf: !state.permissionsOk ? "Skipped: macOS permissions not granted (TC-02 failed)" : null }
     );
@@ -828,13 +832,19 @@ async function main() {
         assert(res.json.bytes > 1000, `Expected bytes > 1000, got ${res.json.bytes}`);
         assert(res.json.focusPreserved === true, "screenshot reported focusPreserved !== true");
         assert(res.json.mousePreserved === true, "screenshot reported mousePreserved !== true");
+        if (state.textEditWindowId) {
+          assert(
+            res.json.windowId === state.textEditWindowId,
+            `windowId mismatch: snapshot=${state.textEditWindowId} vs screenshot=${res.json.windowId}`
+          );
+        }
 
         assert(fs.existsSync(state.screenshotTmpFile), `Output file missing: ${state.screenshotTmpFile}`);
         const fileBuf = fs.readFileSync(state.screenshotTmpFile);
         assert(isValidJpegBuffer(fileBuf), "Captured file does not start with valid JPEG magic bytes (FF D8 FF)");
         assert(fileBuf.length === res.json.bytes, `File byte size (${fileBuf.length}) != JSON bytes (${res.json.bytes})`);
 
-        return `${res.json.width}x${res.json.height} JPEG (${res.json.bytes} bytes, magic=FFD8FF, focusPreserved=true, mousePreserved=true)`;
+        return `${res.json.width}x${res.json.height} JPEG wid=${res.json.windowId} (${res.json.bytes} bytes, magic=FFD8FF, focus/mouse preserved)`;
       },
       {
         skipIf: !state.textEditPid
@@ -857,10 +867,10 @@ async function main() {
         try {
           await client.initialize();
 
-          // (a) tools/list must contain exact 4 tools
+          // (a) tools/list must contain exact 5 tools
           const tools = await client.listTools();
           const toolNames = tools.map((t) => t.name).sort();
-          const expectedTools = ["ax_action", "ax_list_apps", "ax_screenshot", "ax_snapshot"];
+          const expectedTools = ["ax_action", "ax_list_apps", "ax_screenshot", "ax_snapshot", "ax_virtual_input"];
           assert(
             JSON.stringify(toolNames) === JSON.stringify(expectedTools),
             `Expected tools ${JSON.stringify(expectedTools)}, got ${JSON.stringify(toolNames)}`
@@ -917,10 +927,25 @@ async function main() {
           assert(actRes.json?.focusPreserved === true, "MCP ax_action stole focus");
           assert(actRes.json?.mousePreserved === true, "MCP ax_action moved mouse");
 
+          // (f0) Screenshot-before-act guard: coordinate ax_virtual_input before ax_screenshot MUST fail with SCREENSHOT_REQUIRED
+          const shotGuardRes = await client.callTool("ax_virtual_input", {
+            pid: state.textEditPid,
+            windowId: state.textEditWindowId,
+            type: "hover",
+            x: 100,
+            y: 100,
+            coordinateSpace: "screenshot",
+          });
+          assert(shotGuardRes.isError === true, "Screenshot-before-act guard did not set isError=true");
+          assert(
+            shotGuardRes.json?.errorCode === "SCREENSHOT_REQUIRED" || shotGuardRes.text.includes("SCREENSHOT_REQUIRED"),
+            `Expected SCREENSHOT_REQUIRED from virtual input guard, got: ${shotGuardRes.text}`
+          );
+
           // (f) ax_screenshot via MCP returns BOTH text metadata and image block with valid JPEG
           const shotRes = await client.callTool("ax_screenshot", {
             pid: state.textEditPid,
-            windowIndex: state.textEditWindowIndex,
+            windowId: state.textEditWindowId,
             maxWidth: 800,
             quality: 0.72,
             format: "jpeg",
@@ -936,6 +961,21 @@ async function main() {
           assert(imgBuf.length > 1000, `MCP ax_screenshot decoded image too small (${imgBuf.length} bytes)`);
           assert(isValidJpegBuffer(imgBuf), "MCP ax_screenshot image block is not valid JPEG (FF D8 FF)");
 
+          // (f2) ax_virtual_input after ax_screenshot succeeds via MCP with zero focus/mouse drift
+          const viRes = await client.callTool("ax_virtual_input", {
+            pid: state.textEditPid,
+            windowId: state.textEditWindowId,
+            type: "hover",
+            x: 160,
+            y: 120,
+            coordinateSpace: "screenshot",
+            showCursor: false,
+            verifyDelayMs: 50,
+          });
+          assert(!viRes.isError && viRes.json?.ok === true, `MCP ax_virtual_input failed: ${viRes.text}`);
+          assert(viRes.json?.focusPreserved === true, "MCP ax_virtual_input stole focus");
+          assert(viRes.json?.mousePreserved === true, "MCP ax_virtual_input moved mouse");
+
           // (g) Blacklist test via MCP (live blocked app if available, plus deterministic Finder override)
           const liveBlocked = state.apps.find((a) => a.blocked);
           if (liveBlocked) {
@@ -944,6 +984,16 @@ async function main() {
             assert(
               liveBlockRes.json?.errorCode === "APP_BLOCKED" || liveBlockRes.text.includes("APP_BLOCKED"),
               `Expected APP_BLOCKED for ${liveBlocked.name}, got: ${liveBlockRes.text}`
+            );
+            const liveViBlock = await client.callTool("ax_virtual_input", {
+              pid: liveBlocked.pid,
+              type: "press_key",
+              key: "escape",
+            });
+            assert(liveViBlock.isError === true, `Expected isError=true for blocked virtual_input on ${liveBlocked.name}`);
+            assert(
+              liveViBlock.json?.errorCode === "APP_BLOCKED" || liveViBlock.text.includes("APP_BLOCKED"),
+              `Expected APP_BLOCKED for virtual_input on ${liveBlocked.name}, got: ${liveViBlock.text}`
             );
           } else {
             const finder = state.apps.find((a) => a.bundleId.toLowerCase() === "com.apple.finder");
@@ -958,9 +1008,19 @@ async function main() {
               blkRes.json?.errorCode === "APP_BLOCKED" || blkRes.text.includes("APP_BLOCKED"),
               `Expected APP_BLOCKED from MCP server, got: ${blkRes.text}`
             );
+            const blkViRes = await blockedClient.callTool("ax_virtual_input", {
+              pid: finder.pid,
+              type: "press_key",
+              key: "escape",
+            });
+            assert(blkViRes.isError === true, "Expected isError=true on blocked MCP virtual_input");
+            assert(
+              blkViRes.json?.errorCode === "APP_BLOCKED" || blkViRes.text.includes("APP_BLOCKED"),
+              `Expected APP_BLOCKED from MCP virtual_input, got: ${blkViRes.text}`
+            );
           }
 
-          return `4 tools verified, SNAPSHOT_REQUIRED guard OK, snapshot+action(verified)+screenshot(${imgBuf.length}B JPEG)+APP_BLOCKED OK`;
+          return `5 tools verified, SNAPSHOT_REQUIRED & SCREENSHOT_REQUIRED guards OK, snapshot+action+screenshot(${imgBuf.length}B)+virtual_input+APP_BLOCKED OK`;
         } finally {
           await client.close();
           if (blockedClient) await blockedClient.close();
@@ -1007,6 +1067,95 @@ async function main() {
 
       return `typecheck OK, Paseo plugin '${PLUGIN_ID}' status=running (no errors)`;
     });
+
+    // -----------------------------------------------------------------------
+    // TC-10: Virtual Input (Background Click, Keyboard, WindowId, Overlay & Blacklist)
+    // -----------------------------------------------------------------------
+    await runTestCase(
+      "TC-10",
+      "Virtual Input (Pointer, Key, Overlay, Guard)",
+      async () => {
+        // 10a. Background click via screenshot coordinate space + windowId + click-through overlay
+        const clickRes = await runAxHelper([
+          "virtual-input",
+          "--pid",
+          String(state.textEditPid),
+          "--window-id",
+          String(state.textEditWindowId),
+          "--type",
+          "click",
+          "--x",
+          "220",
+          "--y",
+          "180",
+          "--coordinate-space",
+          "screenshot",
+          "--show-cursor",
+          "--verify-delay-ms",
+          "100",
+        ]);
+        assert(clickRes.code === 0 && clickRes.json?.ok === true, `virtual-input click failed: ${clickRes.stdout || clickRes.stderr}`);
+        assert(clickRes.json.windowId === state.textEditWindowId, `windowId mismatch: ${clickRes.json.windowId}`);
+        assert(clickRes.json.focusPreserved === true, "virtual-input click stole foreground focus");
+        assert(clickRes.json.mousePreserved === true, "virtual-input click moved physical mouse");
+
+        // 10b. Background type_text & press_key without touching clipboard or focus
+        const typeRes = await runAxHelper([
+          "virtual-input",
+          "--pid",
+          String(state.textEditPid),
+          "--window-id",
+          String(state.textEditWindowId),
+          "--type",
+          "type_text",
+          "--text",
+          " [VirtualInputOK]",
+          "--verify-delay-ms",
+          "80",
+        ]);
+        assert(typeRes.code === 0 && typeRes.json?.ok === true, `virtual-input type_text failed: ${typeRes.stdout || typeRes.stderr}`);
+        assert(typeRes.json.focusPreserved === true, "virtual-input type_text stole focus");
+        assert(typeRes.json.mousePreserved === true, "virtual-input type_text moved mouse");
+
+        const keyRes = await runAxHelper([
+          "virtual-input",
+          "--pid",
+          String(state.textEditPid),
+          "--window-id",
+          String(state.textEditWindowId),
+          "--type",
+          "press_key",
+          "--key",
+          "escape",
+          "--verify-delay-ms",
+          "50",
+        ]);
+        assert(keyRes.code === 0 && keyRes.json?.ok === true, `virtual-input press_key failed: ${keyRes.stdout || keyRes.stderr}`);
+        assert(keyRes.json.focusPreserved === true, "virtual-input press_key stole focus");
+        assert(keyRes.json.mousePreserved === true, "virtual-input press_key moved mouse");
+
+        // 10c. Hard blacklist enforcement on virtual-input
+        const finder =
+          state.apps.find((a) => a.bundleId.toLowerCase() === "com.apple.finder") ??
+          state.apps.find((a) => !a.blocked && a.bundleId);
+        assert(finder, "No running app available for virtual-input blacklist test");
+        const blkVi = await runAxHelper(
+          ["virtual-input", "--pid", String(finder.pid), "--type", "click", "--x", "50", "--y", "50"],
+          { env: { PASEO_AX_EXTRA_BLOCKED_BUNDLES: finder.bundleId } }
+        );
+        assert(
+          blkVi.json?.ok === false && blkVi.json?.errorCode === "APP_BLOCKED",
+          `Expected APP_BLOCKED on virtual-input, got: ${blkVi.stdout}`
+        );
+
+        return `wid=${state.textEditWindowId} click(coordSpace=screenshot, overlay=${clickRes.json.cursorShown})+type_text+press_key+APP_BLOCKED OK, focus/mouse preserved`;
+      },
+      {
+        skipIf: !state.textEditPid || !state.textEditWindowId
+          ? "Skipped: background TextEdit windowId unavailable (TC-05 failed)"
+          : null,
+      }
+    );
   } finally {
     // -----------------------------------------------------------------------
     // Guaranteed Clean Teardown (zero stray test windows or temp files)

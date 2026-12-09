@@ -38,7 +38,24 @@ interface SnapshotRecord {
   snapshotId: string | null;
   interactiveCount: number;
   windowIndex: number;
+  windowId: number | null;
 }
+
+interface ScreenshotRecord {
+  timestampMs: number;
+  windowId: number | null;
+  width: number;
+  height: number;
+}
+
+const VIRTUAL_POINTER_TYPES = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "hover",
+  "drag",
+  "scroll",
+]);
 
 interface HelperJsonResult {
   ok?: boolean;
@@ -55,10 +72,14 @@ interface HelperJsonResult {
   snapshotId?: string | null;
   interactiveCount?: number;
   windowIndex?: number;
+  windowId?: number;
+  width?: number;
+  height?: number;
   [key: string]: unknown;
 }
 
 const lastSnapshotBySessionPid = new Map<string, SnapshotRecord>();
+const lastScreenshotBySessionPid = new Map<string, ScreenshotRecord>();
 
 const appCache: {
   updatedAt: number;
@@ -75,10 +96,16 @@ export function clearAgentSnapshots(agentId: string): void {
       lastSnapshotBySessionPid.delete(key);
     }
   }
+  for (const key of lastScreenshotBySessionPid.keys()) {
+    if (key.startsWith(prefix)) {
+      lastScreenshotBySessionPid.delete(key);
+    }
+  }
 }
 
 export function clearAllSnapshots(): void {
   lastSnapshotBySessionPid.clear();
+  lastScreenshotBySessionPid.clear();
   appCache.byPid.clear();
   appCache.updatedAt = 0;
 }
@@ -89,11 +116,25 @@ function pruneExpiredSnapshots(now = Date.now()): void {
       lastSnapshotBySessionPid.delete(key);
     }
   }
+  for (const [key, entry] of lastScreenshotBySessionPid.entries()) {
+    if (now - entry.timestampMs > SNAPSHOT_TTL_MS) {
+      lastScreenshotBySessionPid.delete(key);
+    }
+  }
   if (lastSnapshotBySessionPid.size > MAX_SNAPSHOT_ENTRIES) {
     const excess = lastSnapshotBySessionPid.size - MAX_SNAPSHOT_ENTRIES;
     let removed = 0;
     for (const key of lastSnapshotBySessionPid.keys()) {
       lastSnapshotBySessionPid.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+  if (lastScreenshotBySessionPid.size > MAX_SNAPSHOT_ENTRIES) {
+    const excess = lastScreenshotBySessionPid.size - MAX_SNAPSHOT_ENTRIES;
+    let removed = 0;
+    for (const key of lastScreenshotBySessionPid.keys()) {
+      lastScreenshotBySessionPid.delete(key);
       removed += 1;
       if (removed >= excess) break;
     }
@@ -424,6 +465,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       "Capture a semantic Accessibility UI tree snapshot of a background macOS application window by PID without stealing mouse or focus. Returns 1-based interactive element indices for ax_action.",
     input: z.object({
       pid: z.number().int().positive().describe("Target application PID from ax_list_apps."),
+      windowId: z.number().int().positive().optional().describe("Optional stable CGWindowID to target a specific window."),
       windowIndex: z.number().int().min(0).optional().describe("0-based window index (default 0)."),
       maxDepth: z.number().int().min(1).max(30).optional().describe("Max AX tree depth (default 12)."),
       maxNodes: z.number().int().min(1).max(1500).optional().describe("Max returned nodes (default 250)."),
@@ -432,7 +474,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         .optional()
         .describe("Include non-interactive structural nodes in addition to interactive controls."),
     }),
-    async execute({ pid, windowIndex, maxDepth, maxNodes, includeAll }, { agent, signal }) {
+    async execute({ pid, windowId, windowIndex, maxDepth, maxNodes, includeAll }, { agent, signal }) {
       const values = getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
@@ -453,6 +495,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       }
 
       const args = ["snapshot", `--pid=${pid}`];
+      if (windowId !== undefined) args.push(`--window-id=${windowId}`);
       if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
       if (maxDepth !== undefined) args.push(`--max-depth=${maxDepth}`);
       if (maxNodes !== undefined) args.push(`--max-nodes=${maxNodes}`);
@@ -467,14 +510,19 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       pruneExpiredSnapshots(now);
       const actualWindowIndex =
         typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? 0);
+      const actualWindowId = typeof res.windowId === "number" ? res.windowId : (windowId ?? null);
       const record: SnapshotRecord = {
         timestampMs: now,
         snapshotId: typeof res.snapshotId === "string" ? res.snapshotId : null,
         interactiveCount: typeof res.interactiveCount === "number" ? res.interactiveCount : 0,
         windowIndex: actualWindowIndex,
+        windowId: actualWindowId,
       };
       lastSnapshotBySessionPid.set(`${agent.id}:${pid}`, record);
       lastSnapshotBySessionPid.set(`${agent.id}:${pid}:win:${actualWindowIndex}`, record);
+      if (actualWindowId !== null) {
+        lastSnapshotBySessionPid.set(`${agent.id}:${pid}:wid:${actualWindowId}`, record);
+      }
 
       return toolResult(res, false);
     },
@@ -513,10 +561,11 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         .max(5000)
         .optional()
         .describe("Wait duration in ms before reading post-action state (default from settings or 150ms)."),
+      windowId: z.number().int().positive().optional().describe("Optional stable CGWindowID from ax_snapshot."),
       windowIndex: z.number().int().min(0).optional().describe("Optional 0-based window index."),
     }),
     async execute(
-      { pid, index, type, value, deltaX, deltaY, verifyDelayMs, windowIndex },
+      { pid, index, type, value, deltaX, deltaY, verifyDelayMs, windowId, windowIndex },
       { agent, signal },
     ) {
       const values = getSettings();
@@ -542,13 +591,20 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         const now = Date.now();
         pruneExpiredSnapshots(now);
         const key =
-          windowIndex !== undefined
-            ? `${agent.id}:${pid}:win:${windowIndex}`
-            : `${agent.id}:${pid}`;
+          windowId !== undefined
+            ? `${agent.id}:${pid}:wid:${windowId}`
+            : windowIndex !== undefined
+              ? `${agent.id}:${pid}:win:${windowIndex}`
+              : `${agent.id}:${pid}`;
         const last = lastSnapshotBySessionPid.get(key);
         const ageMs = last ? now - last.timestampMs : Number.POSITIVE_INFINITY;
         if (!last || ageMs > SNAPSHOT_TTL_MS) {
-          const winHint = windowIndex !== undefined ? `, windowIndex=${windowIndex}` : "";
+          const winHint =
+            windowId !== undefined
+              ? `, windowId=${windowId}`
+              : windowIndex !== undefined
+                ? `, windowIndex=${windowIndex}`
+                : "";
           return toolResult(
             {
               ok: false,
@@ -575,6 +631,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       if (value !== undefined) args.push(`--value=${value}`);
       if (deltaX !== undefined) args.push(`--delta-x=${deltaX}`);
       if (deltaY !== undefined) args.push(`--delta-y=${deltaY}`);
+      if (windowId !== undefined) args.push(`--window-id=${windowId}`);
       if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
 
       const res = await execHelper(args, values, Math.max(20_000, delayMs + 15_000), signal);
@@ -592,13 +649,14 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       maxWidth: z.number().int().min(256).max(3840).optional().describe("Max image width in pixels (default 1280)."),
       quality: z.number().min(0.1).max(1.0).optional().describe("JPEG quality 0.1–1.0 (default 0.72)."),
       format: z.enum(["jpeg", "png"]).optional().describe("Output image format (default 'jpeg')."),
+      windowId: z.number().int().positive().optional().describe("Optional stable CGWindowID to capture."),
       windowIndex: z.number().int().min(0).optional().describe("0-based window index (default 0)."),
       outputPath: z
         .string()
         .optional()
         .describe("Optional output path inside OS temp directory; defaults to /tmp/paseo-ax-computer-use/shot-<pid>-<ts>-<id>.<ext>."),
     }),
-    async execute({ pid, maxWidth, quality, format, windowIndex, outputPath }, { signal }) {
+    async execute({ pid, maxWidth, quality, format, windowId, windowIndex, outputPath }, { agent, signal }) {
       const values = getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
@@ -650,11 +708,26 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         `--output=${safePath.targetPath}`,
         "--no-base64",
       ];
+      if (windowId !== undefined) args.push(`--window-id=${windowId}`);
       if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
 
       const res = await execHelper(args, values, 25_000, signal);
       if (!res?.ok) {
         return toolResult(res, true);
+      }
+
+      const now = Date.now();
+      pruneExpiredSnapshots(now);
+      const actualWid = typeof res.windowId === "number" ? res.windowId : (windowId ?? null);
+      const shotRec: ScreenshotRecord = {
+        timestampMs: now,
+        windowId: actualWid,
+        width: typeof res.width === "number" ? res.width : 0,
+        height: typeof res.height === "number" ? res.height : 0,
+      };
+      lastScreenshotBySessionPid.set(`${agent.id}:${pid}`, shotRec);
+      if (actualWid !== null) {
+        lastScreenshotBySessionPid.set(`${agent.id}:${pid}:wid:${actualWid}`, shotRec);
       }
 
       if (safePath.isDefault) {
@@ -672,5 +745,176 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
     },
   });
 
-  return [axListAppsTool, axSnapshotTool, axActionTool, axScreenshotTool];
+  const axVirtualInputTool = defineAgentTool({
+    name: "ax_virtual_input",
+    title: "AX Virtual Input",
+    description:
+      "Visual fallback for custom-drawn/sparse UIs (Qt, Canvas, charts): deliver process-targeted background mouse clicks, drags, scrolls, shortcuts, or text typing via CGEvent.postToPid without moving the physical mouse cursor. Requires a recent ax_screenshot(pid) before coordinate actions.",
+    input: z.object({
+      pid: z.number().int().positive().describe("Target application PID."),
+      type: z
+        .enum([
+          "click",
+          "double_click",
+          "right_click",
+          "hover",
+          "drag",
+          "scroll",
+          "press_key",
+          "type_text",
+        ])
+        .describe("Virtual pointer or keyboard action type."),
+      windowId: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Recommended stable CGWindowID from ax_screenshot or ax_snapshot."),
+      windowIndex: z.number().int().min(0).optional().describe("Optional 0-based window index."),
+      x: z.number().optional().describe("Target X coordinate (in screenshot pixels or window points per coordinateSpace)."),
+      y: z.number().optional().describe("Target Y coordinate (in screenshot pixels or window points per coordinateSpace)."),
+      toX: z.number().optional().describe("Destination X coordinate when type is 'drag'."),
+      toY: z.number().optional().describe("Destination Y coordinate when type is 'drag'."),
+      coordinateSpace: z
+        .enum(["screenshot", "window"])
+        .optional()
+        .describe("Coordinate system for x/y/toX/toY: 'screenshot' auto-scales from last ax_screenshot pixels, 'window' uses window-local points."),
+      key: z
+        .string()
+        .optional()
+        .describe("Key or shortcut when type is 'press_key' (e.g. 'enter', 'escape', 'cmd+a', 'cmd+shift+s')."),
+      modifiers: z
+        .array(z.enum(["cmd", "ctrl", "alt", "shift", "fn"]))
+        .optional()
+        .describe("Optional modifier keys for 'press_key'."),
+      text: z.string().optional().describe("Text string to type directly without touching clipboard when type is 'type_text'."),
+      deltaX: z.number().optional().describe("Horizontal wheel delta when type is 'scroll'."),
+      deltaY: z.number().optional().describe("Vertical wheel delta when type is 'scroll'."),
+      steps: z.number().int().min(2).max(40).optional().describe("Interpolation steps when type is 'drag' (default 10)."),
+      showCursor: z
+        .boolean()
+        .optional()
+        .describe("Override click-through virtual cursor overlay (defaults to plugin setting showVirtualCursor)."),
+      verifyImage: z
+        .boolean()
+        .optional()
+        .describe("Capture lightweight before/after thumbnails to report imageChanged boolean."),
+      verifyDelayMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(5000)
+        .optional()
+        .describe("Post-action wait duration in ms (default from settings or 150ms)."),
+    }),
+    async execute(
+      {
+        pid,
+        type,
+        windowId,
+        windowIndex,
+        x,
+        y,
+        toX,
+        toY,
+        coordinateSpace,
+        key,
+        modifiers,
+        text,
+        deltaX,
+        deltaY,
+        steps,
+        showCursor,
+        verifyImage,
+        verifyDelayMs,
+      },
+      { agent, signal },
+    ) {
+      const values = getSettings();
+      const sec = checkWarmPidSecurityPolicy(pid, values);
+      if (sec.blocked) {
+        return toolResult(
+          {
+            ok: false,
+            command: "virtual-input",
+            errorCode: "APP_BLOCKED",
+            message: sec.reason,
+            details: {
+              pid: String(pid),
+              appName: sec.appName ?? "",
+              bundleId: sec.bundleId ?? "",
+            },
+          },
+          true,
+        );
+      }
+
+      const isPointerAction = VIRTUAL_POINTER_TYPES.has(type);
+      const now = Date.now();
+      pruneExpiredSnapshots(now);
+      const shotKey =
+        windowId !== undefined
+          ? `${agent.id}:${pid}:wid:${windowId}`
+          : `${agent.id}:${pid}`;
+      const lastShot =
+        lastScreenshotBySessionPid.get(shotKey) ?? lastScreenshotBySessionPid.get(`${agent.id}:${pid}`);
+
+      if (isPointerAction && values.requireScreenshotBeforeVirtualInput) {
+        const ageMs = lastShot ? now - lastShot.timestampMs : Number.POSITIVE_INFINITY;
+        if (!lastShot || ageMs > SNAPSHOT_TTL_MS) {
+          const winHint = windowId !== undefined ? `, windowId=${windowId}` : "";
+          return toolResult(
+            {
+              ok: false,
+              command: "virtual-input",
+              errorCode: "SCREENSHOT_REQUIRED",
+              message: !lastShot
+                ? `No ax_screenshot recorded for pid ${pid}${winHint} in this session. Call ax_screenshot(pid=${pid}${winHint}) first before coordinate-based ax_virtual_input.`
+                : `Last ax_screenshot for pid ${pid}${winHint} is ${Math.round(ageMs / 1000)}s old (>120s). Call ax_screenshot(pid=${pid}${winHint}) again before ax_virtual_input.`,
+              pid,
+            },
+            true,
+          );
+        }
+      }
+
+      const delayMs = verifyDelayMs ?? values.defaultVerifyDelayMs;
+      const resolvedCoordSpace = coordinateSpace ?? (isPointerAction && lastShot ? "screenshot" : "window");
+      const resolvedWindowId = windowId ?? (windowIndex === undefined ? (lastShot?.windowId ?? undefined) : undefined);
+      const shouldShowCursor = showCursor ?? values.showVirtualCursor;
+
+      const args = [
+        "virtual-input",
+        `--pid=${pid}`,
+        `--type=${type}`,
+        `--verify-delay-ms=${delayMs}`,
+      ];
+      if (resolvedWindowId !== undefined) args.push(`--window-id=${resolvedWindowId}`);
+      if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
+      if (isPointerAction) {
+        args.push(`--coordinate-space=${resolvedCoordSpace}`);
+        if (resolvedCoordSpace === "screenshot" && lastShot && lastShot.width > 0 && lastShot.height > 0) {
+          args.push(`--screenshot-width=${lastShot.width}`);
+          args.push(`--screenshot-height=${lastShot.height}`);
+        }
+      }
+      if (x !== undefined) args.push(`--x=${x}`);
+      if (y !== undefined) args.push(`--y=${y}`);
+      if (toX !== undefined) args.push(`--to-x=${toX}`);
+      if (toY !== undefined) args.push(`--to-y=${toY}`);
+      if (key !== undefined) args.push(`--key=${key}`);
+      if (modifiers && modifiers.length > 0) args.push(`--modifiers=${modifiers.join(",")}`);
+      if (text !== undefined) args.push(`--text=${text}`);
+      if (deltaX !== undefined) args.push(`--delta-x=${deltaX}`);
+      if (deltaY !== undefined) args.push(`--delta-y=${deltaY}`);
+      if (steps !== undefined) args.push(`--steps=${steps}`);
+      if (shouldShowCursor) args.push("--show-cursor");
+      if (verifyImage) args.push("--verify-image");
+
+      const res = await execHelper(args, values, Math.max(25_000, delayMs + 20_000), signal);
+      return toolResult(res, !res?.ok);
+    },
+  });
+
+  return [axListAppsTool, axSnapshotTool, axActionTool, axScreenshotTool, axVirtualInputTool];
 }

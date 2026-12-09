@@ -416,6 +416,8 @@ function PreferencesPanel({
     injectIntoAllAgents: values.injectIntoAllAgents,
     appendSkillPrompt: values.appendSkillPrompt,
     requireSnapshotBeforeAction: values.requireSnapshotBeforeAction,
+    requireScreenshotBeforeVirtualInput: values.requireScreenshotBeforeVirtualInput,
+    showVirtualCursor: values.showVirtualCursor,
     extraBlockedBundleIds: values.extraBlockedBundleIds,
     extraBlockedNames: values.extraBlockedNames,
     defaultMaxWidth: parseStrictInt(values.defaultMaxWidth),
@@ -487,6 +489,20 @@ function PreferencesPanel({
             hint="Reject ax_action until ax_snapshot(pid) has been called within the last 120 seconds."
             value={values.requireSnapshotBeforeAction}
             onValueChange={(value) => edit("requireSnapshotBeforeAction", value)}
+            disabled={settings.saving}
+          />
+          <SettingsSwitch
+            label="Require Screenshot Before Virtual Pointer"
+            hint="Reject coordinate-based ax_virtual_input actions until ax_screenshot(pid) has been captured within 120 seconds."
+            value={values.requireScreenshotBeforeVirtualInput}
+            onValueChange={(value) => edit("requireScreenshotBeforeVirtualInput", value)}
+            disabled={settings.saving}
+          />
+          <SettingsSwitch
+            label="Show Virtual Cursor Overlay"
+            hint="Render a click-through floating virtual pointer & click ripple on visible windows during ax_virtual_input (never moves physical mouse)."
+            value={values.showVirtualCursor}
+            onValueChange={(value) => edit("showVirtualCursor", value)}
             disabled={settings.saving}
           />
         </SettingsCard>

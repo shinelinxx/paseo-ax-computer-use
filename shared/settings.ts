@@ -6,6 +6,8 @@ export const axSettingsSchema = z.object({
   injectIntoAllAgents: z.boolean().default(true),
   appendSkillPrompt: z.boolean().default(true),
   requireSnapshotBeforeAction: z.boolean().default(true),
+  requireScreenshotBeforeVirtualInput: z.boolean().default(true),
+  showVirtualCursor: z.boolean().default(true),
   extraBlockedBundleIds: z.string().default(""),
   extraBlockedNames: z.string().default(""),
   defaultMaxWidth: z.number().int().min(320).max(2560).default(1280),

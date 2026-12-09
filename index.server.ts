@@ -17,15 +17,21 @@ import { diagnosticsCheckRpc, rebuildBinaryRpc } from "./shared/rpc";
 import { axSettings, axSettingsSchema, type AxSettings } from "./shared/settings";
 
 const AX_PROMPT_MARKER = "[AX Computer Use]";
-const AX_TOOL_NAMES = new Set(["ax_list_apps", "ax_snapshot", "ax_action", "ax_screenshot"]);
+const AX_TOOL_NAMES = new Set([
+  "ax_list_apps",
+  "ax_snapshot",
+  "ax_action",
+  "ax_screenshot",
+  "ax_virtual_input",
+]);
 /** Providers whose Paseo integration does not expose plugin `request.tools` and instead consumes `request.mcpServers`. */
 const MCP_SERVER_FALLBACK_PROVIDERS = new Set(["opencode"]);
 const AX_SKILL_PROMPT = [
-  `${AX_PROMPT_MARKER} Background macOS Accessibility & Window Capture MCP rules:`,
-  "1. Read-before-act: call ax_list_apps -> ax_snapshot(pid) -> ax_action(pid, index, ...). Never guess element indices.",
-  "2. Semantic-first, visual fallback: prefer ax_snapshot for UI structure, controls, and text; use ax_screenshot(pid) only when the AX tree is sparse, canvas-rendered, or needs visual confirmation.",
-  "3. Closed-loop verification: inspect ax_action's verified, changedFields, before/after state, focusPreserved, and mousePreserved; re-run ax_snapshot if the UI changed.",
-  "4. Strict security blacklist: never attempt to control terminals, password managers, Keychain/Passwords, system auth dialogs, or user-blocked apps. If Accessibility or Screen Recording permission is denied, instruct the user clearly to grant it in macOS System Settings -> Privacy & Security.",
+  `${AX_PROMPT_MARKER} Background macOS Accessibility, Window Capture & Virtual Pointer MCP rules:`,
+  "1. Semantic-first (native & Electron UI): call ax_list_apps -> ax_snapshot(pid) -> ax_action(pid, index, ...). Never guess element indices.",
+  "2. Visual fallback (sparse/custom-drawn UI such as Qt, Canvas, trading charts): when ax_snapshot returns contentInteractiveCount < 3, call ax_screenshot(pid) and use ax_virtual_input(pid, windowId, type, x, y, coordinateSpace='screenshot') or press_key/type_text. NEVER fall back to shell swift -e, cliclick, osascript activate, or global .cghidEventTap events that hijack the physical mouse or foreground focus.",
+  "3. Closed-loop verification: inspect verified, changedFields, focusPreserved, mousePreserved, and windowId; re-run ax_snapshot or ax_screenshot if UI changed.",
+  "4. Strict security blacklist: never attempt to control terminals, password managers, Keychain/Passwords, system auth dialogs, AXSecureTextField, or user-blocked apps. If Accessibility or Screen Recording permission is denied, instruct the user clearly to grant it in macOS System Settings -> Privacy & Security.",
 ].join("\n");
 
 export default function contribute(server: PluginServerContext) {
@@ -120,6 +126,8 @@ export default function contribute(server: PluginServerContext) {
               values.extraBlockedNames,
             ),
             PASEO_AX_REQUIRE_SNAPSHOT: String(values.requireSnapshotBeforeAction),
+            PASEO_AX_REQUIRE_SCREENSHOT: String(values.requireScreenshotBeforeVirtualInput),
+            PASEO_AX_SHOW_VIRTUAL_CURSOR: String(values.showVirtualCursor),
             PASEO_AX_MAX_WIDTH: String(values.defaultMaxWidth),
             PASEO_AX_JPEG_QUALITY: String(values.defaultJpegQuality),
             PASEO_AX_VERIFY_DELAY_MS: String(values.defaultVerifyDelayMs),

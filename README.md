@@ -126,23 +126,25 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapt
 
 ## MCP 工具与 CLI 接口速查
 
-### 4 个标准 MCP 工具 (`mcp/server.mjs`)
+### 5 个标准 MCP 工具 (`mcp/server.mjs` & Paseo `defineAgentTool`)
 
 | 工具名 | 必填参数 | 可选参数 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `ax_list_apps` | 无 | `includeAccessory` | 列出运行中桌面应用（含 `pid`、`bundleId`、`windowCount`、`blocked`）。 |
-| `ax_snapshot` | `pid` | `windowIndex`, `maxDepth`, `maxNodes`, `includeAll` | 读取后台窗口无障碍语义树，返回带 1-based `index` 的交互控件与静态文本。 |
-| `ax_action` | `pid`, `index`, `type` | `value`, `deltaX`, `deltaY`, `verifyDelayMs`, `windowIndex` | 执行后台语义动作（`press`, `set-value`, `scroll`, `scroll-to-visible`, `increment`, `decrement`, `confirm`, `cancel`, `show-menu`, `pick`, `focus-element`）并做 150ms 闭环校验。 |
-| `ax_screenshot` | `pid` | `maxWidth`, `quality`, `format`, `windowIndex` | 后台穿透捕获目标窗口截图，返回元数据文本块 + 原生 MCP `image` 块。 |
+| `ax_snapshot` | `pid` | `windowId`, `windowIndex`, `maxDepth`, `maxNodes`, `includeAll` | 读取后台窗口无障碍语义树，返回带 1-based `index` 的交互控件、`windowId`、`contentInteractiveCount` 与静态文本。 |
+| `ax_action` | `pid`, `index`, `type` | `value`, `deltaX`, `deltaY`, `verifyDelayMs`, `windowId`, `windowIndex` | 执行后台语义动作（`press`, `set-value`, `scroll`, `scroll-to-visible`, `increment`, `decrement`, `confirm`, `cancel`, `show-menu`, `pick`, `focus-element`）并做 150ms 闭环校验。 |
+| `ax_screenshot` | `pid` | `maxWidth`, `quality`, `format`, `windowId`, `windowIndex` | 后台穿透捕获目标窗口截图，返回 `windowId`、`windowFrame` 元数据与压缩图像。 |
+| `ax_virtual_input` | `pid`, `type` | `windowId`, `windowIndex`, `x`, `y`, `toX`, `toY`, `coordinateSpace`, `key`, `modifiers`, `text`, `deltaX`, `deltaY`, `steps`, `showCursor`, `verifyImage`, `verifyDelayMs` | 自绘/稀疏 UI 视觉兜底：通过 `CGEvent.postToPid` 后台定向投递虚拟鼠标点击/拖拽/滚轮与快捷键/Unicode 文本输入（支持截图坐标自动换算、点击穿透虚拟光标提示与 `Esc`/晃鼠标急停），不移动物理鼠标。 |
 
 ### Swift CLI 子命令 (`bin/ax-helper`)
 
 ```bash
 ./bin/ax-helper check-permissions
 ./bin/ax-helper list-apps [--include-accessory]
-./bin/ax-helper snapshot --pid <pid> [--window-index 0] [--max-depth 12] [--max-nodes 250] [--include-all] [--no-enhanced-ui]
-./bin/ax-helper action --pid <pid> --index <N> --type <press|set-value|scroll|scroll-to-visible|increment|decrement|confirm|cancel|show-menu|pick|focus-element> [--value "..."] [--delta-x 0] [--delta-y 3] [--verify-delay-ms 150]
-./bin/ax-helper screenshot --pid <pid> [--max-width 1280] [--quality 0.72] [--format jpeg|png] [--window-index 0] [--output /tmp/out.jpg] [--no-base64]
+./bin/ax-helper snapshot --pid <pid> [--window-id <wid>] [--window-index 0] [--max-depth 12] [--max-nodes 250] [--include-all] [--no-enhanced-ui]
+./bin/ax-helper action --pid <pid> --index <N> --type <press|set-value|scroll|scroll-to-visible|increment|decrement|confirm|cancel|show-menu|pick|focus-element> [--value "..."] [--delta-x 0] [--delta-y 3] [--verify-delay-ms 150] [--window-id <wid>]
+./bin/ax-helper screenshot --pid <pid> [--max-width 1280] [--quality 0.72] [--format jpeg|png] [--window-id <wid>] [--window-index 0] [--output /tmp/out.jpg] [--no-base64]
+./bin/ax-helper virtual-input --pid <pid> --type <click|double_click|right_click|hover|drag|scroll|press_key|type_text> [--window-id <wid>] [--x 200 --y 150 --coordinate-space screenshot] [--key cmd+a] [--text "hello"] [--show-cursor] [--verify-image]
 ```
 
 ### 安全黑名单与自定义扩展

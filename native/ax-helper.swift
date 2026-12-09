@@ -140,6 +140,9 @@ private let knownBooleanFlags: Set<String> = [
     "include-menubar",
     "no-enhanced-ui",
     "no-base64",
+    "show-cursor",
+    "verify-image",
+    "no-focus-recovery",
 ]
 
 private let knownValueOptions: Set<String> = [
@@ -150,6 +153,7 @@ private let knownValueOptions: Set<String> = [
     "delta-x",
     "delta-y",
     "window-index",
+    "window-id",
     "max-depth",
     "max-nodes",
     "verify-delay-ms",
@@ -157,6 +161,24 @@ private let knownValueOptions: Set<String> = [
     "quality",
     "format",
     "output",
+    "x",
+    "y",
+    "to-x",
+    "to-y",
+    "coordinate-space",
+    "screenshot-width",
+    "screenshot-height",
+    "key",
+    "modifiers",
+    "text",
+    "steps",
+]
+
+private let titlebarSystemSubroles: Set<String> = [
+    "AXCloseButton",
+    "AXMinimizeButton",
+    "AXFullScreenButton",
+    "AXZoomButton",
 ]
 
 private let electronOrBrowserBundlePrefixes: [String] = [
@@ -207,10 +229,24 @@ struct AppInfoJSON: Codable {
 
 struct WindowSummaryJSON: Codable {
     let index: Int
+    let windowId: UInt32?
     let title: String
     let subrole: String
     let minimized: Bool
     let frame: RectJSON?
+}
+
+struct ScreenshotMetaCacheFile: Codable {
+    let timestampMs: Int64
+    let pid: Int32
+    let bundleId: String
+    let windowId: UInt32
+    let windowTitle: String
+    let frame: RectJSON
+    let originalWidth: Int
+    let originalHeight: Int
+    let width: Int
+    let height: Int
 }
 
 struct ElementJSON: Codable {
@@ -305,11 +341,13 @@ struct SnapshotResponse: Codable {
     let isActive: Bool
     let hasWindow: Bool
     let windowIndex: Int
+    let windowId: UInt32?
     let windowTitle: String
     let windowFrame: RectJSON?
     let windows: [WindowSummaryJSON]
     let enhancedUIEnabled: Bool
     let interactiveCount: Int
+    let contentInteractiveCount: Int
     let truncated: Bool
     let elements: [ElementJSON]
     let staticTexts: [String]
@@ -355,6 +393,7 @@ struct ScreenshotResponse: Codable {
     let bundleId: String
     let windowId: UInt32
     let windowTitle: String
+    let windowFrame: RectJSON?
     let isOnScreen: Bool
     let format: String
     let mimeType: String
@@ -366,6 +405,34 @@ struct ScreenshotResponse: Codable {
     let outputPath: String?
     let base64: String?
     let focusPreserved: Bool
+    let mousePreserved: Bool
+}
+
+struct VirtualInputResponse: Codable {
+    let ok: Bool
+    let command: String
+    let pid: Int32
+    let appName: String
+    let bundleId: String
+    let windowId: UInt32
+    let windowTitleBefore: String
+    let windowTitleAfter: String
+    let windowFrame: RectJSON
+    let actionType: String
+    let coordinateSpace: String?
+    let resolvedLocalPoint: PointJSON?
+    let resolvedScreenPoint: PointJSON?
+    let verifyDelayMs: Int
+    let verified: Bool
+    let imageChanged: Bool?
+    let cursorShown: Bool
+    let syntheticActivateSent: Bool
+    let focusRecovered: Bool
+    let frontmostBefore: Int32?
+    let frontmostAfter: Int32?
+    let focusPreserved: Bool
+    let mouseBefore: PointJSON
+    let mouseAfter: PointJSON
     let mousePreserved: Bool
 }
 
@@ -1182,6 +1249,7 @@ func resolveElementByPath(root: AXUIElement, path: [Int]) -> AXUIElement? {
 struct TargetWindowSelection {
     let root: AXUIElement
     let hasWindow: Bool
+    let windowId: UInt32?
     let windowTitle: String
     let windowFrame: RectJSON?
     let windows: [WindowSummaryJSON]
@@ -1200,10 +1268,20 @@ func windowDefaultPriority(_ summary: WindowSummaryJSON) -> Int {
     return 0
 }
 
+func axWindowId(_ w: AXUIElement) -> UInt32? {
+    var wid: CGWindowID = 0
+    if _AXUIElementGetWindow(w, &wid) == .success && wid != 0 {
+        return wid
+    }
+    return nil
+}
+
 func readWindowSummary(_ w: AXUIElement, index: Int) -> WindowSummaryJSON {
+    let wid = axWindowId(w)
     if let b = axCopyMultiple(w, windowSummaryBatchAttrs), b.count == 5 {
         return WindowSummaryJSON(
             index: index,
+            windowId: wid,
             title: cfAsString(b[0]) ?? "",
             subrole: cfAsString(b[1]) ?? "",
             minimized: cfAsBool(b[2]) ?? false,
@@ -1212,6 +1290,7 @@ func readWindowSummary(_ w: AXUIElement, index: Int) -> WindowSummaryJSON {
     }
     return WindowSummaryJSON(
         index: index,
+        windowId: wid,
         title: axCopyString(w, kAXTitleAttribute) ?? "",
         subrole: axCopyString(w, kAXSubroleAttribute) ?? "",
         minimized: axCopyBool(w, kAXMinimizedAttribute) ?? false,
@@ -1219,7 +1298,12 @@ func readWindowSummary(_ w: AXUIElement, index: Int) -> WindowSummaryJSON {
     )
 }
 
-func selectTargetWindow(appEl: AXUIElement, windowIndex: Int, explicitWindowIndex: Bool = false) -> TargetWindowSelection {
+func selectTargetWindow(
+    appEl: AXUIElement,
+    windowIndex: Int,
+    explicitWindowIndex: Bool = false,
+    preferredWindowId: UInt32? = nil
+) -> TargetWindowSelection {
     let rawWindows = axCopyElements(appEl, kAXWindowsAttribute)
     var summaries: [WindowSummaryJSON] = []
     summaries.reserveCapacity(rawWindows.count)
@@ -1228,10 +1312,35 @@ func selectTargetWindow(appEl: AXUIElement, windowIndex: Int, explicitWindowInde
     }
 
     if !rawWindows.isEmpty {
+        if let wantWid = preferredWindowId {
+            if let matchIdx = summaries.firstIndex(where: { $0.windowId == wantWid }) {
+                return TargetWindowSelection(
+                    root: rawWindows[matchIdx],
+                    hasWindow: true,
+                    windowId: summaries[matchIdx].windowId,
+                    windowTitle: summaries[matchIdx].title,
+                    windowFrame: summaries[matchIdx].frame,
+                    windows: summaries,
+                    actualIndex: matchIdx,
+                    outOfBounds: false
+                )
+            }
+            return TargetWindowSelection(
+                root: rawWindows[0],
+                hasWindow: true,
+                windowId: summaries[0].windowId,
+                windowTitle: summaries[0].title,
+                windowFrame: summaries[0].frame,
+                windows: summaries,
+                actualIndex: 0,
+                outOfBounds: true
+            )
+        }
         if explicitWindowIndex && (windowIndex < 0 || windowIndex >= rawWindows.count) {
             return TargetWindowSelection(
                 root: rawWindows[0],
                 hasWindow: true,
+                windowId: summaries[0].windowId,
                 windowTitle: summaries[0].title,
                 windowFrame: summaries[0].frame,
                 windows: summaries,
@@ -1261,6 +1370,7 @@ func selectTargetWindow(appEl: AXUIElement, windowIndex: Int, explicitWindowInde
         return TargetWindowSelection(
             root: chosen,
             hasWindow: true,
+            windowId: summaries[chosenIndex].windowId,
             windowTitle: summaries[chosenIndex].title,
             windowFrame: summaries[chosenIndex].frame,
             windows: summaries,
@@ -1271,25 +1381,28 @@ func selectTargetWindow(appEl: AXUIElement, windowIndex: Int, explicitWindowInde
 
     if let focusedWin = axCopyElement(appEl, kAXFocusedWindowAttribute) ?? axCopyElement(appEl, kAXMainWindowAttribute) {
         let fallbackSummary = readWindowSummary(focusedWin, index: 0)
+        let widMismatch = preferredWindowId != nil && fallbackSummary.windowId != preferredWindowId
         return TargetWindowSelection(
             root: focusedWin,
             hasWindow: true,
+            windowId: fallbackSummary.windowId,
             windowTitle: fallbackSummary.title,
             windowFrame: fallbackSummary.frame,
             windows: [fallbackSummary],
             actualIndex: 0,
-            outOfBounds: explicitWindowIndex && windowIndex != 0
+            outOfBounds: widMismatch || (explicitWindowIndex && windowIndex != 0)
         )
     }
 
     return TargetWindowSelection(
         root: appEl,
         hasWindow: false,
+        windowId: nil,
         windowTitle: "",
         windowFrame: nil,
         windows: [],
         actualIndex: 0,
-        outOfBounds: explicitWindowIndex && windowIndex > 0
+        outOfBounds: (preferredWindowId != nil) || (explicitWindowIndex && windowIndex > 0)
     )
 }
 
@@ -1419,6 +1532,23 @@ func parseOptionalInt(_ options: [String: String], key: String, command: String,
     return min(max(parsed, minVal), maxVal)
 }
 
+func parseOptionalUInt32(_ options: [String: String], key: String, command: String) -> UInt32? {
+    guard let raw = options[key] else { return nil }
+    guard let parsed = UInt32(raw.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 else {
+        emitError(command: command, code: "INVALID_ARGUMENTS", message: "Invalid positive integer for --\(key): \(raw)")
+    }
+    return parsed
+}
+
+func countContentInteractiveElements(_ elements: [ElementJSON]) -> Int {
+    return elements.filter { el in
+        if let sub = el.subrole, titlebarSystemSubroles.contains(sub) {
+            return false
+        }
+        return true
+    }.count
+}
+
 func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
     let command = "snapshot"
     let app = requireTargetApp(command: command, options: options)
@@ -1438,6 +1568,7 @@ func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
     let maxNodes = parseOptionalInt(options, key: "max-nodes", command: command, defaultValue: 250, min: 1, max: 1500)
     let explicitWindowIndex = options["window-index"] != nil
     let windowIndex = parseOptionalInt(options, key: "window-index", command: command, defaultValue: 0, min: 0, max: 1000)
+    let preferredWindowId = parseOptionalUInt32(options, key: "window-id", command: command)
     let includeAll = flags.contains("include-all")
     let includeMenuBar = flags.contains("include-menubar")
     let disableEnhanced = flags.contains("no-enhanced-ui")
@@ -1463,12 +1594,19 @@ func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
         }
     }
 
-    var target = selectTargetWindow(appEl: appEl, windowIndex: windowIndex, explicitWindowIndex: explicitWindowIndex)
+    var target = selectTargetWindow(
+        appEl: appEl,
+        windowIndex: windowIndex,
+        explicitWindowIndex: explicitWindowIndex,
+        preferredWindowId: preferredWindowId
+    )
     if target.outOfBounds {
         emitError(
             command: command,
             code: "WINDOW_NOT_FOUND",
-            message: "Window index \(windowIndex) is out of range for pid \(pid) (\(appName), windowCount=\(target.windows.count))."
+            message: preferredWindowId != nil
+                ? "Window id \(preferredWindowId!) not found for pid \(pid) (\(appName), windowCount=\(target.windows.count))."
+                : "Window index \(windowIndex) is out of range for pid \(pid) (\(appName), windowCount=\(target.windows.count))."
         )
     }
 
@@ -1480,13 +1618,21 @@ func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
         includeMenuBar: includeMenuBar
     )
 
-    if !disableEnhanced && !enhancedEnabled && target.hasWindow && result.elements.count < 3 {
+    // Exclude standard macOS titlebar traffic-light buttons (Close/Minimize/FullScreen/Zoom)
+    // so sparse/custom-drawn windows still trigger AXEnhancedUserInterface fallback.
+    var contentCount = countContentInteractiveElements(result.elements)
+    if !disableEnhanced && !enhancedEnabled && target.hasWindow && contentCount < 3 {
         if axCopyBool(appEl, "AXEnhancedUserInterface") != true {
             let err = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             if err == .success {
                 enhancedEnabled = true
                 Thread.sleep(forTimeInterval: 0.08)
-                target = selectTargetWindow(appEl: appEl, windowIndex: windowIndex, explicitWindowIndex: explicitWindowIndex)
+                target = selectTargetWindow(
+                    appEl: appEl,
+                    windowIndex: windowIndex,
+                    explicitWindowIndex: explicitWindowIndex,
+                    preferredWindowId: preferredWindowId
+                )
                 result = collectTree(
                     root: target.root,
                     maxDepth: maxDepth,
@@ -1494,6 +1640,7 @@ func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
                     includeAll: includeAll,
                     includeMenuBar: includeMenuBar
                 )
+                contentCount = countContentInteractiveElements(result.elements)
             }
         }
     }
@@ -1529,11 +1676,13 @@ func runSnapshot(flags: Set<String>, options: [String: String]) -> Never {
         isActive: app.isActive,
         hasWindow: target.hasWindow,
         windowIndex: target.actualIndex,
+        windowId: target.windowId,
         windowTitle: target.windowTitle,
         windowFrame: target.windowFrame,
         windows: target.windows,
         enhancedUIEnabled: enhancedEnabled,
         interactiveCount: result.elements.count,
+        contentInteractiveCount: contentCount,
         truncated: result.truncated,
         elements: result.elements,
         staticTexts: result.staticTexts,
@@ -1754,6 +1903,7 @@ func runAction(flags: Set<String>, options: [String: String]) -> Never {
 
     let verifyDelayMs = parseOptionalInt(options, key: "verify-delay-ms", command: command, defaultValue: 150, min: 0, max: 5000)
     let explicitWindowOpt = options["window-index"] != nil
+    let preferredWindowId = parseOptionalUInt32(options, key: "window-id", command: command)
     let explicitWindowVal = explicitWindowOpt
         ? parseOptionalInt(options, key: "window-index", command: command, defaultValue: 0, min: 0, max: 1000)
         : nil
@@ -1771,12 +1921,19 @@ func runAction(flags: Set<String>, options: [String: String]) -> Never {
     let appEl = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(appEl, 2.0)
 
-    let targetWindowBefore = selectTargetWindow(appEl: appEl, windowIndex: windowIndex, explicitWindowIndex: explicitWindowIndex)
-    if explicitWindowOpt && targetWindowBefore.outOfBounds {
+    let targetWindowBefore = selectTargetWindow(
+        appEl: appEl,
+        windowIndex: windowIndex,
+        explicitWindowIndex: explicitWindowIndex,
+        preferredWindowId: preferredWindowId
+    )
+    if (explicitWindowOpt || preferredWindowId != nil) && targetWindowBefore.outOfBounds {
         emitError(
             command: command,
             code: "WINDOW_NOT_FOUND",
-            message: "Window index \(windowIndex) is out of range for pid \(pid) (\(appName), windowCount=\(targetWindowBefore.windows.count))."
+            message: preferredWindowId != nil
+                ? "Window id \(preferredWindowId!) not found for pid \(pid) (\(appName), windowCount=\(targetWindowBefore.windows.count))."
+                : "Window index \(windowIndex) is out of range for pid \(pid) (\(appName), windowCount=\(targetWindowBefore.windows.count))."
         )
     }
 
@@ -2096,6 +2253,52 @@ func encodeCGImage(_ image: CGImage, format: String, quality: Double) -> (data: 
     return (mutableData as Data, isPng ? "image/png" : "image/jpeg", isPng ? "png" : "jpeg")
 }
 
+func screenshotMetaCachePath(pid: Int32, windowId: UInt32) -> URL {
+    return snapshotCacheDir().appendingPathComponent("shot-pid-\(pid)-win-\(windowId).json")
+}
+
+func saveScreenshotMetaCache(_ meta: ScreenshotMetaCacheFile) {
+    let encoder = JSONEncoder()
+    guard let data = try? encoder.encode(meta) else { return }
+    let path = screenshotMetaCachePath(pid: meta.pid, windowId: meta.windowId)
+    try? data.write(to: path, options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+}
+
+func loadScreenshotMetaCache(pid: Int32, bundleId: String, windowId: UInt32?) -> ScreenshotMetaCacheFile? {
+    let maxAgeMs: Int64 = 180_000
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+    func decodeValid(_ url: URL) -> ScreenshotMetaCacheFile? {
+        guard let data = try? Data(contentsOf: url),
+              let meta = try? JSONDecoder().decode(ScreenshotMetaCacheFile.self, from: data),
+              meta.pid == pid,
+              meta.bundleId == bundleId,
+              (nowMs - meta.timestampMs) <= maxAgeMs
+        else { return nil }
+        return meta
+    }
+
+    if let wid = windowId {
+        return decodeValid(screenshotMetaCachePath(pid: pid, windowId: wid))
+    }
+
+    let dir = snapshotCacheDir()
+    guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+        return nil
+    }
+    let prefix = "shot-pid-\(pid)-win-"
+    var newest: ScreenshotMetaCacheFile?
+    for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
+        if let candidate = decodeValid(file) {
+            if newest == nil || candidate.timestampMs > newest!.timestampMs {
+                newest = candidate
+            }
+        }
+    }
+    return newest
+}
+
 func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never {
     let command = "screenshot"
     let app = requireTargetApp(command: command, options: options)
@@ -2127,6 +2330,7 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
     let normalizedFormat = (format == "jpg") ? "jpeg" : format
     let explicitWindowIndex = options["window-index"] != nil
     let windowIndex = parseOptionalInt(options, key: "window-index", command: command, defaultValue: 0, min: 0, max: 1000)
+    let preferredWindowId = parseOptionalUInt32(options, key: "window-id", command: command)
     let outputPath = options["output"]
     let omitBase64 = flags.contains("no-base64")
 
@@ -2134,10 +2338,10 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
     let mouseBefore = currentMousePoint()
 
     // Align window selection with AX selectTargetWindow via _AXUIElementGetWindow when Accessibility is granted
-    var axTargetWindowId: CGWindowID? = nil
+    var axTargetWindowId: CGWindowID? = preferredWindowId
     var axTargetTitle: String? = nil
     var axTargetFrame: RectJSON? = nil
-    if AXIsProcessTrusted() {
+    if axTargetWindowId == nil && AXIsProcessTrusted() {
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.5)
         let axSel = selectTargetWindow(appEl: appEl, windowIndex: windowIndex, explicitWindowIndex: explicitWindowIndex)
@@ -2149,10 +2353,7 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
             )
         }
         if axSel.hasWindow {
-            var wid: CGWindowID = 0
-            if _AXUIElementGetWindow(axSel.root, &wid) == .success && wid != 0 {
-                axTargetWindowId = wid
-            }
+            axTargetWindowId = axSel.windowId
             axTargetTitle = axSel.windowTitle
             axTargetFrame = axSel.windowFrame
         }
@@ -2188,6 +2389,13 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
         var chosen: SCWindow? = nil
         if let wid = axTargetWindowId {
             chosen = appWindows.first(where: { $0.windowID == wid })
+            if chosen == nil && preferredWindowId != nil {
+                emitError(
+                    command: command,
+                    code: "WINDOW_NOT_FOUND",
+                    message: "Window id \(wid) not found in capturable windows for pid \(pid) (\(appName))."
+                )
+            }
         }
         if chosen == nil, let wantFrame = axTargetFrame {
             chosen = candidates.first(where: { win in
@@ -2218,6 +2426,12 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
 
         let origW = max(Int(selectedWindow.frame.width.rounded()), 1)
         let origH = max(Int(selectedWindow.frame.height.rounded()), 1)
+        let winFrame = RectJSON(
+            x: (Double(selectedWindow.frame.origin.x) * 10).rounded() / 10,
+            y: (Double(selectedWindow.frame.origin.y) * 10).rounded() / 10,
+            width: (Double(selectedWindow.frame.width) * 10).rounded() / 10,
+            height: (Double(selectedWindow.frame.height) * 10).rounded() / 10
+        )
 
         // Compute compressed target pixel dimensions preserving aspect ratio
         let scale: Double
@@ -2257,6 +2471,19 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
             }
         }
 
+        saveScreenshotMetaCache(ScreenshotMetaCacheFile(
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
+            pid: pid,
+            bundleId: bundleId,
+            windowId: selectedWindow.windowID,
+            windowTitle: selectedWindow.title ?? "",
+            frame: winFrame,
+            originalWidth: origW,
+            originalHeight: origH,
+            width: cgImage.width,
+            height: cgImage.height
+        ))
+
         let frontAfter = frontmostPidNow(pumpRunLoop: true)
         let mouseAfter = currentMousePoint()
 
@@ -2268,6 +2495,7 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
             bundleId: bundleId,
             windowId: selectedWindow.windowID,
             windowTitle: selectedWindow.title ?? "",
+            windowFrame: winFrame,
             isOnScreen: selectedWindow.isOnScreen,
             format: encoded.finalFormat,
             mimeType: encoded.mimeType,
@@ -2291,6 +2519,773 @@ func runScreenshot(flags: Set<String>, options: [String: String]) async -> Never
     }
 }
 
+// MARK: - Process-Targeted Background Virtual Input (Zero Physical Mouse Hijack)
+
+private struct VirtualPSN {
+    var highLongOfPSN: UInt32 = 0
+    var lowLongOfPSN: UInt32 = 0
+}
+
+private typealias CGEventSetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
+private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> OSStatus
+private typealias SLPSPostEventRecordToFn = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>) -> CGError
+
+private enum PrivateInputSPI {
+    static let skyLightHandle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+        RTLD_LAZY
+    )
+
+    static let cgEventSetWindowLocation: CGEventSetWindowLocationFn? = {
+        let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
+            ?? skyLightHandle.flatMap { dlsym($0, "CGEventSetWindowLocation") }
+        guard let sym else { return nil }
+        return unsafeBitCast(sym, to: CGEventSetWindowLocationFn.self)
+    }()
+
+    static let getProcessForPID: GetProcessForPIDFn? = {
+        let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessForPID")
+        guard let sym else { return nil }
+        return unsafeBitCast(sym, to: GetProcessForPIDFn.self)
+    }()
+
+    static let slpsPostEventRecordTo: SLPSPostEventRecordToFn? = {
+        guard let handle = skyLightHandle,
+              let sym = dlsym(handle, "SLPSPostEventRecordTo")
+        else { return nil }
+        return unsafeBitCast(sym, to: SLPSPostEventRecordToFn.self)
+    }()
+
+    static func sendBackgroundKeyWindowRecord(pid: Int32, windowId: UInt32) -> Bool {
+        guard let getPSN = getProcessForPID,
+              let postRecord = slpsPostEventRecordTo
+        else { return false }
+        var psn = VirtualPSN()
+        return withUnsafeMutableBytes(of: &psn) { psnBuf -> Bool in
+            guard let psnPtr = psnBuf.baseAddress else { return false }
+            guard getPSN(pid, psnPtr) == noErr else { return false }
+
+            // Minimal WindowServer synthetic focus-record (0x01 / 0x02) delivered only to target PSN
+            // without calling NSRunningApplication.activate() or raising the window over the user's workspace.
+            var widLE = windowId.littleEndian
+            var bytes1 = [UInt8](repeating: 0, count: 0xf8)
+            bytes1[0x04] = 0xf8
+            bytes1[0x08] = 0x01
+            bytes1[0x3a] = 0x10
+            withUnsafeBytes(of: &widLE) { raw in
+                for i in 0..<4 { bytes1[0x3c + i] = raw[i] }
+            }
+            let err1 = postRecord(psnPtr, &bytes1)
+
+            var bytes2 = [UInt8](repeating: 0, count: 0xf8)
+            bytes2[0x04] = 0xf8
+            bytes2[0x08] = 0x02
+            bytes2[0x3a] = 0x10
+            withUnsafeBytes(of: &widLE) { raw in
+                for i in 0..<4 { bytes2[0x3c + i] = raw[i] }
+            }
+            let err2 = postRecord(psnPtr, &bytes2)
+            return err1 == .success || err2 == .success
+        }
+    }
+}
+
+private func asyncSleepMs(_ ms: Double) async {
+    guard ms > 0 else { return }
+    try? await Task.sleep(nanoseconds: UInt64(ms * 1_000_000.0))
+}
+
+private final class VirtualCursorView: NSView {
+    var rippleProgress: CGFloat = 0.35
+    var showRipple: Bool = true
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+
+        if showRipple {
+            let radius = 10.0 + rippleProgress * 14.0
+            let alpha = max(0.12, 0.72 * (1.0 - rippleProgress * 0.6))
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: alpha).cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.strokeEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+            ctx.setFillColor(NSColor(calibratedRed: 0.18, green: 0.83, blue: 0.75, alpha: alpha * 0.22).cgColor)
+            ctx.fillEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+        }
+
+        // Crisp pointer tip anchored exactly at center
+        let path = CGMutablePath()
+        path.move(to: center)
+        path.addLine(to: CGPoint(x: center.x, y: center.y - 16))
+        path.addLine(to: CGPoint(x: center.x + 4.5, y: center.y - 12))
+        path.addLine(to: CGPoint(x: center.x + 8.5, y: center.y - 18.5))
+        path.addLine(to: CGPoint(x: center.x + 11.2, y: center.y - 17))
+        path.addLine(to: CGPoint(x: center.x + 7.2, y: center.y - 10.5))
+        path.addLine(to: CGPoint(x: center.x + 12.5, y: center.y - 10.5))
+        path.closeSubpath()
+
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.95).cgColor)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.98).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.strokePath()
+    }
+}
+
+private final class VirtualCursorOverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class VirtualCursorOverlayController {
+    private var window: VirtualCursorOverlayWindow?
+    private var cursorView: VirtualCursorView?
+
+    private func appKitOrigin(forQuartzPoint pt: CGPoint, size: CGFloat) -> CGPoint {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080.0
+        let appKitY = primaryHeight - pt.y
+        return CGPoint(x: pt.x - size / 2.0, y: appKitY - size / 2.0)
+    }
+
+    func show(at quartzPoint: CGPoint, showRipple: Bool = true, holdMs: Int = 140) -> Bool {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let size: CGFloat = 64.0
+        let origin = appKitOrigin(forQuartzPoint: quartzPoint, size: size)
+        let rect = NSRect(x: origin.x, y: origin.y, width: size, height: size)
+
+        if window == nil {
+            let win = VirtualCursorOverlayWindow(
+                contentRect: rect,
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false
+            )
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.level = .floating
+            win.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .stationary]
+            let view = VirtualCursorView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+            win.contentView = view
+            self.window = win
+            self.cursorView = view
+        } else {
+            window?.setFrameOrigin(origin)
+        }
+
+        cursorView?.showRipple = showRipple
+        cursorView?.rippleProgress = 0.2
+        cursorView?.needsDisplay = true
+        window?.orderFrontRegardless()
+
+        if holdMs > 0 {
+            let steps = 3
+            let stepSec = (Double(holdMs) / 1000.0) / Double(steps)
+            for i in 1...steps {
+                cursorView?.rippleProgress = CGFloat(i) / CGFloat(steps)
+                cursorView?.needsDisplay = true
+                RunLoop.main.run(until: Date().addingTimeInterval(stepSec))
+            }
+        } else {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return true
+    }
+
+    func close() {
+        window?.orderOut(nil)
+        window?.close()
+        window = nil
+        cursorView = nil
+    }
+}
+
+private let keyCodeMap: [String: CGKeyCode] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
+    "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
+    "return": 36, "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+    ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+    "backspace": 51, "delete": 51, "escape": 53, "esc": 53,
+    "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103,
+    "f10": 109, "f12": 111, "home": 115, "pageup": 116, "page_up": 116,
+    "forwarddelete": 117, "forward_delete": 117, "f4": 118, "end": 119, "f2": 120,
+    "pagedown": 121, "page_down": 121, "f1": 122,
+    "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124,
+    "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
+]
+
+private func parseKeyAndModifiers(keySpec: String, explicitModifiers: String?) -> (keyCode: CGKeyCode, flags: CGEventFlags)? {
+    var flags: CGEventFlags = []
+    var tokens: [String] = []
+    if let explicit = explicitModifiers, !explicit.isEmpty {
+        for raw in explicit.components(separatedBy: CharacterSet(charactersIn: ",+ ")) {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !t.isEmpty { tokens.append(t) }
+        }
+    }
+    let keyParts = keySpec.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+    guard let primaryKey = keyParts.last else { return nil }
+    if keyParts.count > 1 {
+        tokens.append(contentsOf: keyParts.dropLast())
+    }
+    for mod in tokens {
+        switch mod {
+        case "cmd", "command", "meta", "super":
+            flags.insert(.maskCommand)
+        case "ctrl", "control":
+            flags.insert(.maskControl)
+        case "alt", "opt", "option":
+            flags.insert(.maskAlternate)
+        case "shift":
+            flags.insert(.maskShift)
+        case "fn", "function":
+            flags.insert(.maskSecondaryFn)
+        default:
+            return nil
+        }
+    }
+    guard let code = keyCodeMap[primaryKey] else { return nil }
+    return (code, flags)
+}
+
+private func checkEmergencyStop(mouseStart: PointJSON) -> String? {
+    // Physical Escape key (keyCode 53) immediately aborts virtual input
+    if CGEventSource.keyState(.hidSystemState, key: 53) {
+        return "escape_key"
+    }
+    let cur = currentMousePoint()
+    let dist = hypot(cur.x - mouseStart.x, cur.y - mouseStart.y)
+    if dist > 120.0 {
+        return "mouse_shake"
+    }
+    return nil
+}
+
+private func isFocusedElementSecureTextField(pid: Int32) -> Bool {
+    guard AXIsProcessTrusted() else { return false }
+    let appEl = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appEl, 0.8)
+    guard let focused = axCopyElement(appEl, kAXFocusedUIElementAttribute) else { return false }
+    let role = axCopyString(focused, kAXRoleAttribute) ?? ""
+    if role == "AXSecureTextField" { return true }
+    let subrole = axCopyString(focused, kAXSubroleAttribute) ?? ""
+    return subrole == "AXSecureTextField"
+}
+
+private func attachWindowMetadata(event: CGEvent, windowId: UInt32, localPoint: CGPoint) {
+    PrivateInputSPI.cgEventSetWindowLocation?(event, localPoint)
+    if let f1 = CGEventField(rawValue: 91) {
+        event.setIntegerValueField(f1, value: Int64(windowId))
+    }
+    if let f2 = CGEventField(rawValue: 92) {
+        event.setIntegerValueField(f2, value: Int64(windowId))
+    }
+}
+
+private func captureWindowVisualDigest(pid: Int32, windowId: UInt32) async -> Data? {
+    guard CGPreflightScreenCaptureAccess() else { return nil }
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        guard let win = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.windowID == windowId }) else {
+            return nil
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: win)
+        let config = SCStreamConfiguration()
+        config.width = 160
+        config.height = 100
+        config.showsCursor = false
+        config.scalesToFit = true
+        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return encodeCGImage(img, format: "png", quality: 0.8)?.data
+    } catch {
+        return nil
+    }
+}
+
+private func resolveWindowInfoForVirtualInput(
+    pid: Int32,
+    appName: String,
+    windowIdOpt: UInt32?,
+    windowIndex: Int,
+    explicitWindowIndex: Bool
+) -> (windowId: UInt32, title: String, frame: RectJSON, isOnScreen: Bool)? {
+    // 1. Try CGWindowList first (works even without AX tree nodes, fast, zero IPC to target app)
+    var cgCandidates: [(windowId: UInt32, title: String, frame: RectJSON, isOnScreen: Bool)] = []
+    if let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        for info in list {
+            guard let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, ownerPid == pid else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer != 0 { continue }
+            guard let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value, wid > 0 else { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = (bounds["X"] as? NSNumber)?.doubleValue,
+                  let y = (bounds["Y"] as? NSNumber)?.doubleValue,
+                  let w = (bounds["Width"] as? NSNumber)?.doubleValue,
+                  let h = (bounds["Height"] as? NSNumber)?.doubleValue,
+                  w >= 40 && h >= 40
+            else { continue }
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            cgCandidates.append((wid, title, RectJSON(x: x, y: y, width: w, height: h), isOnScreen))
+        }
+    }
+
+    if let wantWid = windowIdOpt {
+        if let exact = cgCandidates.first(where: { $0.windowId == wantWid }) {
+            return exact
+        }
+        return nil
+    }
+
+    // 2. Align with AX selectTargetWindow when Accessibility is granted
+    if AXIsProcessTrusted() {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 1.5)
+        let axSel = selectTargetWindow(appEl: appEl, windowIndex: windowIndex, explicitWindowIndex: explicitWindowIndex)
+        if explicitWindowIndex && axSel.outOfBounds {
+            return nil
+        }
+        if let wid = axSel.windowId, let matched = cgCandidates.first(where: { $0.windowId == wid }) {
+            return matched
+        }
+        if axSel.hasWindow, let frame = axSel.windowFrame, let wid = axSel.windowId {
+            return (wid, axSel.windowTitle, frame, true)
+        }
+    }
+
+    let sorted = cgCandidates.sorted { lhs, rhs in
+        if lhs.isOnScreen != rhs.isOnScreen { return lhs.isOnScreen }
+        let lt = !lhs.title.isEmpty
+        let rt = !rhs.title.isEmpty
+        if lt != rt { return lt }
+        return (lhs.frame.width * lhs.frame.height) > (rhs.frame.width * rhs.frame.height)
+    }
+    guard !sorted.isEmpty else { return nil }
+    if explicitWindowIndex && windowIndex >= sorted.count { return nil }
+    return sorted[min(windowIndex, sorted.count - 1)]
+}
+
+private let supportedVirtualInputTypes: Set<String> = [
+    "click", "double_click", "right_click", "hover", "drag", "scroll", "press_key", "type_text",
+]
+
+private let pointerVirtualInputTypes: Set<String> = [
+    "click", "double_click", "right_click", "hover", "drag", "scroll",
+]
+
+func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Never {
+    let command = "virtual-input"
+    let app = requireTargetApp(command: command, options: options)
+    let pid = app.processIdentifier
+    let appName = app.localizedName ?? "PID \(pid)"
+    let bundleId = app.bundleIdentifier ?? ""
+
+    guard let actionType = options["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          supportedVirtualInputTypes.contains(actionType)
+    else {
+        emitError(
+            command: command,
+            code: "INVALID_ARGUMENTS",
+            message: "Missing or unsupported --type. Supported: click, double_click, right_click, hover, drag, scroll, press_key, type_text."
+        )
+    }
+
+    let isPointerAction = pointerVirtualInputTypes.contains(actionType)
+    let verifyDelayMs = parseOptionalInt(options, key: "verify-delay-ms", command: command, defaultValue: 150, min: 0, max: 5000)
+    let preferredWindowId = parseOptionalUInt32(options, key: "window-id", command: command)
+    let explicitWindowIndex = options["window-index"] != nil
+    let windowIndex = parseOptionalInt(options, key: "window-index", command: command, defaultValue: 0, min: 0, max: 1000)
+    let showCursor = flags.contains("show-cursor")
+    let verifyImage = flags.contains("verify-image")
+    let allowFocusRecovery = !flags.contains("no-focus-recovery")
+
+    func parseOptDouble(_ key: String) -> Double? {
+        guard let raw = options[key] else { return nil }
+        guard let v = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite else {
+            emitError(command: command, code: "INVALID_ARGUMENTS", message: "Invalid finite number for --\(key): \(raw)")
+        }
+        return v
+    }
+
+    // Validate action-specific arguments upfront
+    var rawX: Double? = nil
+    var rawY: Double? = nil
+    var rawToX: Double? = nil
+    var rawToY: Double? = nil
+    var scrollDx: Double = 0
+    var scrollDy: Double = 0
+    var parsedKey: (keyCode: CGKeyCode, flags: CGEventFlags)? = nil
+    var typeTextPayload: String = ""
+
+    if isPointerAction {
+        rawX = parseOptDouble("x")
+        rawY = parseOptDouble("y")
+        guard rawX != nil && rawY != nil else {
+            emitError(command: command, code: "INVALID_ARGUMENTS", message: "\(actionType) requires numeric --x and --y.")
+        }
+        if actionType == "drag" {
+            rawToX = parseOptDouble("to-x")
+            rawToY = parseOptDouble("to-y")
+            guard rawToX != nil && rawToY != nil else {
+                emitError(command: command, code: "INVALID_ARGUMENTS", message: "drag requires numeric --to-x and --to-y.")
+            }
+        }
+        if actionType == "scroll" {
+            scrollDx = parseOptDouble("delta-x") ?? 0
+            scrollDy = parseOptDouble("delta-y") ?? 0
+            if scrollDx == 0 && scrollDy == 0 {
+                emitError(command: command, code: "INVALID_ARGUMENTS", message: "scroll requires non-zero --delta-x or --delta-y.")
+            }
+        }
+    } else if actionType == "press_key" {
+        guard let keySpec = options["key"], !keySpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            emitError(command: command, code: "INVALID_ARGUMENTS", message: "press_key requires --key <key or cmd+key>.")
+        }
+        guard let resolved = parseKeyAndModifiers(keySpec: keySpec, explicitModifiers: options["modifiers"]) else {
+            emitError(command: command, code: "INVALID_ARGUMENTS", message: "Unsupported key or modifier specification: \(keySpec)")
+        }
+        parsedKey = resolved
+    } else if actionType == "type_text" {
+        guard let txt = options["text"] else {
+            emitError(command: command, code: "INVALID_ARGUMENTS", message: "type_text requires --text <string>.")
+        }
+        typeTextPayload = txt
+    }
+
+    // Block keyboard input into AXSecureTextField
+    if (actionType == "press_key" || actionType == "type_text") && isFocusedElementSecureTextField(pid: pid) {
+        emitError(
+            command: command,
+            code: "SECURE_FIELD_BLOCKED",
+            message: "Refusing to send keyboard input to focused AXSecureTextField for security."
+        )
+    }
+
+    guard let winInfo = resolveWindowInfoForVirtualInput(
+        pid: pid,
+        appName: appName,
+        windowIdOpt: preferredWindowId,
+        windowIndex: windowIndex,
+        explicitWindowIndex: explicitWindowIndex
+    ) else {
+        emitError(
+            command: command,
+            code: "WINDOW_NOT_FOUND",
+            message: preferredWindowId != nil
+                ? "Window id \(preferredWindowId!) not found for pid \(pid) (\(appName))."
+                : "No target window found for pid \(pid) (\(appName))."
+        )
+    }
+
+    let coordSpaceRaw = (options["coordinate-space"] ?? "window").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard coordSpaceRaw == "window" || coordSpaceRaw == "screenshot" else {
+        emitError(command: command, code: "INVALID_ARGUMENTS", message: "Unsupported --coordinate-space '\(coordSpaceRaw)'. Expected 'window' or 'screenshot'.")
+    }
+
+    var scaleX = 1.0
+    var scaleY = 1.0
+    if isPointerAction && coordSpaceRaw == "screenshot" {
+        let explicitShotW = parseOptDouble("screenshot-width")
+        let explicitShotH = parseOptDouble("screenshot-height")
+        if let sw = explicitShotW, let sh = explicitShotH, sw > 0, sh > 0 {
+            scaleX = winInfo.frame.width / sw
+            scaleY = winInfo.frame.height / sh
+        } else if let meta = loadScreenshotMetaCache(pid: pid, bundleId: bundleId, windowId: winInfo.windowId),
+                  meta.width > 0, meta.height > 0
+        {
+            scaleX = winInfo.frame.width / Double(meta.width)
+            scaleY = winInfo.frame.height / Double(meta.height)
+        } else {
+            emitError(
+                command: command,
+                code: "SCREENSHOT_META_NOT_FOUND",
+                message: "coordinate-space=screenshot requires a recent screenshot for pid \(pid) windowId \(winInfo.windowId) (or explicit --screenshot-width and --screenshot-height)."
+            )
+        }
+    }
+
+    var localPt: CGPoint? = nil
+    var screenPt: CGPoint? = nil
+    var toLocalPt: CGPoint? = nil
+    var toScreenPt: CGPoint? = nil
+
+    if let rx = rawX, let ry = rawY {
+        let lx = min(max(rx * scaleX, 0.0), max(winInfo.frame.width - 1.0, 0.0))
+        let ly = min(max(ry * scaleY, 0.0), max(winInfo.frame.height - 1.0, 0.0))
+        localPt = CGPoint(x: lx, y: ly)
+        screenPt = CGPoint(x: winInfo.frame.x + lx, y: winInfo.frame.y + ly)
+    }
+    if let rtx = rawToX, let rty = rawToY {
+        let tlx = min(max(rtx * scaleX, 0.0), max(winInfo.frame.width - 1.0, 0.0))
+        let tly = min(max(rty * scaleY, 0.0), max(winInfo.frame.height - 1.0, 0.0))
+        toLocalPt = CGPoint(x: tlx, y: tly)
+        toScreenPt = CGPoint(x: winInfo.frame.x + tlx, y: winInfo.frame.y + tly)
+    }
+
+    let frontBefore = frontmostPidNow()
+    let mouseBefore = currentMousePoint()
+
+    if let abortReason = checkEmergencyStop(mouseStart: mouseBefore) {
+        emitError(
+            command: command,
+            code: "EMERGENCY_STOP",
+            message: "Virtual input aborted before execution by user emergency stop (\(abortReason)).",
+            details: ["abortedBy": abortReason]
+        )
+    }
+
+    guard let source = CGEventSource(stateID: .privateState) else {
+        emitError(command: command, code: "EVENT_SOURCE_FAILED", message: "Failed to create private CGEventSource.")
+    }
+
+    let beforeDigest: Data? = verifyImage ? await captureWindowVisualDigest(pid: pid, windowId: winInfo.windowId) : nil
+
+    // Send non-activating background key-window record so apps accept background events
+    let syntheticActivateSent = PrivateInputSPI.sendBackgroundKeyWindowRecord(pid: pid, windowId: winInfo.windowId)
+
+    var cursorShown = false
+    let overlayController: VirtualCursorOverlayController? = (showCursor && isPointerAction && winInfo.isOnScreen)
+        ? await MainActor.run { VirtualCursorOverlayController() }
+        : nil
+
+    func postMouse(type: CGEventType, button: CGMouseButton, screen: CGPoint, local: CGPoint, clickState: Int64 = 1) -> Bool {
+        guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: screen, mouseButton: button) else {
+            return false
+        }
+        ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+        attachWindowMetadata(event: ev, windowId: winInfo.windowId, localPoint: local)
+        ev.postToPid(pid)
+        return true
+    }
+
+    switch actionType {
+    case "click":
+        guard let sp = screenPt, let lp = localPt else { break }
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: true, holdMs: 120) }
+        }
+        _ = postMouse(type: .mouseMoved, button: .left, screen: sp, local: lp, clickState: 0)
+        await asyncSleepMs(15)
+        guard postMouse(type: .leftMouseDown, button: .left, screen: sp, local: lp, clickState: 1) else {
+            emitError(command: command, code: "EVENT_POST_FAILED", message: "Failed to create leftMouseDown event.")
+        }
+        await asyncSleepMs(35)
+        _ = postMouse(type: .leftMouseUp, button: .left, screen: sp, local: lp, clickState: 1)
+    case "double_click":
+        guard let sp = screenPt, let lp = localPt else { break }
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: true, holdMs: 120) }
+        }
+        _ = postMouse(type: .leftMouseDown, button: .left, screen: sp, local: lp, clickState: 1)
+        await asyncSleepMs(25)
+        _ = postMouse(type: .leftMouseUp, button: .left, screen: sp, local: lp, clickState: 1)
+        await asyncSleepMs(40)
+        if let abortReason = checkEmergencyStop(mouseStart: mouseBefore) {
+            await MainActor.run { overlayController?.close() }
+            emitError(command: command, code: "EMERGENCY_STOP", message: "Aborted mid double_click (\(abortReason)).", details: ["abortedBy": abortReason])
+        }
+        _ = postMouse(type: .leftMouseDown, button: .left, screen: sp, local: lp, clickState: 2)
+        await asyncSleepMs(25)
+        _ = postMouse(type: .leftMouseUp, button: .left, screen: sp, local: lp, clickState: 2)
+    case "right_click":
+        guard let sp = screenPt, let lp = localPt else { break }
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: true, holdMs: 120) }
+        }
+        _ = postMouse(type: .rightMouseDown, button: .right, screen: sp, local: lp, clickState: 1)
+        await asyncSleepMs(35)
+        _ = postMouse(type: .rightMouseUp, button: .right, screen: sp, local: lp, clickState: 1)
+    case "hover":
+        guard let sp = screenPt, let lp = localPt else { break }
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: false, holdMs: 120) }
+        }
+        _ = postMouse(type: .mouseMoved, button: .left, screen: sp, local: lp, clickState: 0)
+    case "drag":
+        guard let sp = screenPt, let lp = localPt, let tsp = toScreenPt, let tlp = toLocalPt else { break }
+        let dragSteps = parseOptionalInt(options, key: "steps", command: command, defaultValue: 10, min: 2, max: 40)
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: true, holdMs: 40) }
+        }
+        _ = postMouse(type: .leftMouseDown, button: .left, screen: sp, local: lp, clickState: 1)
+        await asyncSleepMs(30)
+        for step in 1...dragSteps {
+            if let abortReason = checkEmergencyStop(mouseStart: mouseBefore) {
+                _ = postMouse(type: .leftMouseUp, button: .left, screen: sp, local: lp, clickState: 1)
+                await MainActor.run { overlayController?.close() }
+                emitError(command: command, code: "EMERGENCY_STOP", message: "Aborted mid drag (\(abortReason)).", details: ["abortedBy": abortReason])
+            }
+            let frac = Double(step) / Double(dragSteps)
+            let curScreen = CGPoint(x: sp.x + (tsp.x - sp.x) * frac, y: sp.y + (tsp.y - sp.y) * frac)
+            let curLocal = CGPoint(x: lp.x + (tlp.x - lp.x) * frac, y: lp.y + (tlp.y - lp.y) * frac)
+            if let ctrl = overlayController {
+                _ = await MainActor.run { ctrl.show(at: curScreen, showRipple: false, holdMs: 0) }
+            }
+            _ = postMouse(type: .leftMouseDragged, button: .left, screen: curScreen, local: curLocal, clickState: 1)
+            await asyncSleepMs(15)
+        }
+        _ = postMouse(type: .leftMouseUp, button: .left, screen: tsp, local: tlp, clickState: 1)
+    case "scroll":
+        guard let sp = screenPt, let lp = localPt else { break }
+        if let ctrl = overlayController {
+            cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: false, holdMs: 90) }
+        }
+        let wheelY = Int32(max(min((-scrollDy).rounded(), 100), -100))
+        let wheelX = Int32(max(min((-scrollDx).rounded(), 100), -100))
+        guard let scrollEv = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .line,
+            wheelCount: 2,
+            wheel1: wheelY,
+            wheel2: wheelX,
+            wheel3: 0
+        ) else {
+            emitError(command: command, code: "EVENT_POST_FAILED", message: "Failed to create scrollWheelEvent.")
+        }
+        scrollEv.location = sp
+        attachWindowMetadata(event: scrollEv, windowId: winInfo.windowId, localPoint: lp)
+        scrollEv.postToPid(pid)
+    case "press_key":
+        guard let pk = parsedKey else { break }
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: pk.keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: pk.keyCode, keyDown: false)
+        else {
+            emitError(command: command, code: "EVENT_POST_FAILED", message: "Failed to create keyboard CGEvent.")
+        }
+        keyDown.flags = pk.flags
+        keyUp.flags = pk.flags
+        keyDown.postToPid(pid)
+        await asyncSleepMs(25)
+        keyUp.postToPid(pid)
+    case "type_text":
+        // Stream Unicode UTF-16 chunks directly to pid without touching the user's clipboard
+        let segments = typeTextPayload.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\t" })
+        var cursorIdx = typeTextPayload.startIndex
+        for seg in segments {
+            if let abortReason = checkEmergencyStop(mouseStart: mouseBefore) {
+                emitError(command: command, code: "EMERGENCY_STOP", message: "Aborted mid type_text (\(abortReason)).", details: ["abortedBy": abortReason])
+            }
+            if !seg.isEmpty {
+                let utf16 = Array(seg.utf16)
+                var offset = 0
+                while offset < utf16.count {
+                    let end = min(offset + 16, utf16.count)
+                    var chunk = Array(utf16[offset..<end])
+                    if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+                    {
+                        down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        down.postToPid(pid)
+                        await asyncSleepMs(10)
+                        up.postToPid(pid)
+                    }
+                    offset = end
+                    await asyncSleepMs(10)
+                }
+            }
+            cursorIdx = typeTextPayload.index(cursorIdx, offsetBy: seg.count)
+            if cursorIdx < typeTextPayload.endIndex {
+                let sepChar = typeTextPayload[cursorIdx]
+                let sepCode: CGKeyCode = (sepChar == "\t") ? 48 : 36
+                if let d = CGEvent(keyboardEventSource: source, virtualKey: sepCode, keyDown: true),
+                   let u = CGEvent(keyboardEventSource: source, virtualKey: sepCode, keyDown: false)
+                {
+                    d.postToPid(pid)
+                    await asyncSleepMs(15)
+                    u.postToPid(pid)
+                }
+                cursorIdx = typeTextPayload.index(after: cursorIdx)
+            }
+        }
+    default:
+        break
+    }
+
+    await MainActor.run { overlayController?.close() }
+
+    if verifyDelayMs > 0 {
+        await asyncSleepMs(Double(verifyDelayMs))
+    }
+
+    var frontAfter = frontmostPidNow(pumpRunLoop: true)
+    let mouseAfter = currentMousePoint()
+    let mousePreserved = pointsEqual(mouseBefore, mouseAfter)
+    var focusRecovered = false
+
+    // Gentle focus recovery if the target app pulled focus on its own while user did not interact
+    if allowFocusRecovery,
+       let beforePid = frontBefore,
+       let afterPid = frontAfter,
+       afterPid != beforePid,
+       mousePreserved
+    {
+        let secSinceKey = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let secSinceClick = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
+        if secSinceKey > 0.35 && secSinceClick > 0.35 {
+            if let prevApp = NSRunningApplication(processIdentifier: beforePid) {
+                prevApp.activate(options: [])
+                await asyncSleepMs(50)
+                frontAfter = frontmostPidNow(pumpRunLoop: true)
+                focusRecovered = (frontAfter == beforePid)
+            }
+        }
+    }
+
+    let afterWinInfo = resolveWindowInfoForVirtualInput(
+        pid: pid,
+        appName: appName,
+        windowIdOpt: winInfo.windowId,
+        windowIndex: windowIndex,
+        explicitWindowIndex: false
+    )
+    let windowTitleAfter = afterWinInfo?.title ?? winInfo.title
+
+    var imageChanged: Bool? = nil
+    if verifyImage, let bDig = beforeDigest, let aDig = await captureWindowVisualDigest(pid: pid, windowId: winInfo.windowId) {
+        imageChanged = (bDig != aDig)
+    }
+
+    let focusPreserved = (frontBefore == frontAfter)
+
+    emitJSON(VirtualInputResponse(
+        ok: true,
+        command: command,
+        pid: pid,
+        appName: appName,
+        bundleId: bundleId,
+        windowId: winInfo.windowId,
+        windowTitleBefore: winInfo.title,
+        windowTitleAfter: windowTitleAfter,
+        windowFrame: winInfo.frame,
+        actionType: actionType,
+        coordinateSpace: isPointerAction ? coordSpaceRaw : nil,
+        resolvedLocalPoint: localPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
+        resolvedScreenPoint: screenPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
+        verifyDelayMs: verifyDelayMs,
+        verified: true,
+        imageChanged: imageChanged,
+        cursorShown: cursorShown,
+        syntheticActivateSent: syntheticActivateSent,
+        focusRecovered: focusRecovered,
+        frontmostBefore: frontBefore,
+        frontmostAfter: frontAfter,
+        focusPreserved: focusPreserved,
+        mouseBefore: mouseBefore,
+        mouseAfter: mouseAfter,
+        mousePreserved: mousePreserved
+    ))
+}
+
 // MARK: - Main Entry Point
 
 @main
@@ -2301,7 +3296,7 @@ struct AXHelperCLI {
             emitError(
                 command: "help",
                 code: "USAGE",
-                message: "Usage: ax-helper <list-apps|snapshot|action|screenshot|check-permissions> [options]"
+                message: "Usage: ax-helper <list-apps|snapshot|action|screenshot|virtual-input|check-permissions> [options]"
             )
         }
 
@@ -2318,11 +3313,13 @@ struct AXHelperCLI {
             runAction(flags: parsed.flags, options: parsed.options)
         case "screenshot":
             await runScreenshot(flags: parsed.flags, options: parsed.options)
+        case "virtual-input", "pointer":
+            await runVirtualInput(flags: parsed.flags, options: parsed.options)
         default:
             emitError(
                 command: subcommand,
                 code: "UNKNOWN_COMMAND",
-                message: "Unknown subcommand '\(subcommand)'. Supported: list-apps, snapshot, action, screenshot, check-permissions."
+                message: "Unknown subcommand '\(subcommand)'. Supported: list-apps, snapshot, action, screenshot, virtual-input, check-permissions."
             )
         }
     }
