@@ -1,0 +1,39 @@
+{
+  "name": "paseo-ax-computer-use",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Background macOS Accessibility & Window Capture MCP for Paseo agents without stealing mouse or focus.",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "SKILL.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "mcp/",
+    "native/",
+    "scripts/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:swift": "./scripts/build-swift.sh",
+    "mcp": "node mcp/server.mjs",
+    "self-test": "node scripts/self-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.20.2",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3"
+  }
+}

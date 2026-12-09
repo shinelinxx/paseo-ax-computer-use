@@ -1,0 +1,129 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export type BinarySource = "env" | "local" | "cache" | "missing";
+
+export interface ResolvedBinary {
+  path: string;
+  exists: boolean;
+  executable: boolean;
+  source: BinarySource;
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function isExecutableFile(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isMatchingPluginRoot(dir: string): boolean {
+  const manifestPath = path.join(dir, "paseo-plugin.json");
+  if (!isFile(manifestPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { id?: unknown };
+    if (parsed.id === "paseo-ax-computer-use") return true;
+  } catch {
+    // Fall through to structural check.
+  }
+  return isFile(path.join(dir, "mcp", "server.mjs"));
+}
+
+function walkUpForPluginRoot(startDir: string, maxDepth: number): string | null {
+  let current = path.resolve(startDir);
+  for (let depth = 0; depth <= maxDepth; depth += 1) {
+    if (isMatchingPluginRoot(current)) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+export function resolvePluginRoot(): string {
+  const envDir = process.env.PASEO_AX_PLUGIN_DIR?.trim();
+  if (envDir && isMatchingPluginRoot(envDir)) {
+    return path.resolve(envDir);
+  }
+
+  try {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const fromModule = walkUpForPluginRoot(moduleDir, 5);
+    if (fromModule) return fromModule;
+  } catch {
+    // Ignore and fall back to cwd.
+  }
+
+  const fromCwd = walkUpForPluginRoot(process.cwd(), 3);
+  if (fromCwd) return fromCwd;
+
+  try {
+    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  } catch {
+    return process.cwd();
+  }
+}
+
+export function resolveMcpServerPath(pluginRoot = resolvePluginRoot()): string {
+  return path.join(pluginRoot, "mcp", "server.mjs");
+}
+
+export function resolveBuildScriptPath(pluginRoot = resolvePluginRoot()): string {
+  return path.join(pluginRoot, "scripts", "build-swift.sh");
+}
+
+export function resolveAxHelperBinary(pluginRoot = resolvePluginRoot()): ResolvedBinary {
+  const envPath = process.env.PASEO_AX_HELPER_BIN?.trim();
+  const localPath = path.join(pluginRoot, "bin", "ax-helper");
+  const cachePath = path.join(os.homedir(), ".cache", "paseo-ax-computer-use", "ax-helper");
+
+  const candidates: Array<{ path: string; source: Exclude<BinarySource, "missing"> }> = [];
+  if (envPath) {
+    candidates.push({ path: path.resolve(envPath), source: "env" });
+  }
+  candidates.push({ path: localPath, source: "local" });
+  candidates.push({ path: cachePath, source: "cache" });
+
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate.path)) {
+      return {
+        path: candidate.path,
+        exists: true,
+        executable: true,
+        source: candidate.source,
+      };
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (isFile(candidate.path)) {
+      return {
+        path: candidate.path,
+        exists: true,
+        executable: false,
+        source: candidate.source,
+      };
+    }
+  }
+
+  return {
+    path: envPath ? path.resolve(envPath) : localPath,
+    exists: false,
+    executable: false,
+    source: "missing",
+  };
+}
