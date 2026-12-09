@@ -14,7 +14,11 @@ export const DEFAULT_BLOCKED_BUNDLE_IDS: readonly string[] = [
   "co.zeit.hyper",
   "com.panic.prompt",
   "com.termius-dmg.mac",
+  "com.termius.mac",
   "com.tabby.tabby",
+  "org.tabby",
+  "com.raphaelamorim.rio",
+  "dev.commandline.waveterm",
   // Password Managers & Keychains
   "com.1password.1password",
   "com.agilebits.onepassword7",
@@ -29,10 +33,25 @@ export const DEFAULT_BLOCKED_BUNDLE_IDS: readonly string[] = [
   "com.nordpass.macos",
   "com.roboform.mac",
   "com.keepersecurity.passwordmanager",
+  "me.proton.pass.electron",
+  "com.protonpass.mac",
+  "com.strongboxsafe.strongbox",
   // System Auth / Security Agents
   "com.apple.securityagent",
   "com.apple.localauthentication.uiagent",
   "com.apple.coreauthui",
+  "com.apple.loginwindow",
+  "com.apple.usernotificationcenter",
+  "com.apple.authorizationhost",
+  "com.apple.authkitui",
+];
+
+export const DEFAULT_BLOCKED_EXACT_NAMES: readonly string[] = [
+  "warp",
+  "kitty",
+  "终端",
+  "密码",
+  "passwords",
 ];
 
 export const DEFAULT_BLOCKED_NAME_KEYWORDS: readonly string[] = [
@@ -41,24 +60,22 @@ export const DEFAULT_BLOCKED_NAME_KEYWORDS: readonly string[] = [
   "keepass",
   "keychain access",
   "钥匙串访问",
-  "passwords",
-  "密码",
   "lastpass",
   "dashlane",
   "nordpass",
   "enpass",
+  "proton pass",
+  "strongbox",
   "terminal",
-  "终端",
   "iterm",
   "ghostty",
   "alacritty",
-  "kitty",
   "wezterm",
-  "warp",
   "securityagent",
 ];
 
 const defaultBundleSet = new Set(DEFAULT_BLOCKED_BUNDLE_IDS);
+const defaultExactNameSet = new Set(DEFAULT_BLOCKED_EXACT_NAMES);
 
 export interface ExtraBlockPolicy {
   bundleIds?: readonly string[];
@@ -67,6 +84,17 @@ export interface ExtraBlockPolicy {
 
 export function normalizeCsvEnv(raw: string): string {
   return parseCsvList(raw).join(",");
+}
+
+export function mergeExtraBlockedEnv(hostRaw: string | undefined, settingsRaw: string | undefined): string {
+  const merged = new Set<string>();
+  for (const item of parseCsvList(hostRaw ?? "")) {
+    merged.add(item);
+  }
+  for (const item of parseCsvList(settingsRaw ?? "")) {
+    merged.add(item);
+  }
+  return Array.from(merged).join(",");
 }
 
 export function getBlockedReason(
@@ -89,8 +117,12 @@ export function getBlockedReason(
     return `App blocked by user policy (bundleId: ${bundleId})`;
   }
 
+  if (lowerName && defaultExactNameSet.has(lowerName)) {
+    return `Sensitive app blocked by default security policy (matched app name: ${lowerName})`;
+  }
+
   for (const kw of DEFAULT_BLOCKED_NAME_KEYWORDS) {
-    if (lowerName === kw || lowerName.includes(kw)) {
+    if (lowerName.includes(kw)) {
       return `Sensitive app blocked by default security policy (matched keyword: ${kw})`;
     }
   }
@@ -98,7 +130,7 @@ export function getBlockedReason(
   for (const rawKw of extra?.nameKeywords ?? []) {
     const kw = rawKw.trim().toLowerCase();
     if (!kw) continue;
-    if (lowerName === kw || lowerName.includes(kw)) {
+    if (lowerName.includes(kw)) {
       return `App blocked by user policy (matched keyword: ${kw})`;
     }
   }

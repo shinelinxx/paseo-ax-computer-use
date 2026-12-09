@@ -3,12 +3,13 @@ import fs from "node:fs";
 import type { DiagnosticsCheckResult, RebuildBinaryResult } from "../shared/rpc";
 import { parseCsvList, type AxSettings } from "../shared/settings";
 import {
+  invalidateBinaryCache,
   resolveAxHelperBinary,
   resolveBuildScriptPath,
   resolveMcpServerPath,
   resolvePluginRoot,
 } from "./paths";
-import { getBlockedReason, normalizeCsvEnv } from "./security";
+import { getBlockedReason, mergeExtraBlockedEnv } from "./security";
 
 interface ExecResult {
   stdout: string;
@@ -140,12 +141,20 @@ export async function runDiagnosticsCheck(settings?: AxSettings): Promise<Diagno
     };
   }
 
-  const extraBundleList = parseCsvList(settings?.extraBlockedBundleIds ?? "");
-  const extraNameList = parseCsvList(settings?.extraBlockedNames ?? "");
+  const mergedBundlesCsv = mergeExtraBlockedEnv(
+    process.env.PASEO_AX_EXTRA_BLOCKED_BUNDLES,
+    settings?.extraBlockedBundleIds,
+  );
+  const mergedNamesCsv = mergeExtraBlockedEnv(
+    process.env.PASEO_AX_EXTRA_BLOCKED_NAMES,
+    settings?.extraBlockedNames,
+  );
+  const extraBundleList = parseCsvList(mergedBundlesCsv);
+  const extraNameList = parseCsvList(mergedNamesCsv);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    PASEO_AX_EXTRA_BLOCKED_BUNDLES: normalizeCsvEnv(settings?.extraBlockedBundleIds ?? ""),
-    PASEO_AX_EXTRA_BLOCKED_NAMES: normalizeCsvEnv(settings?.extraBlockedNames ?? ""),
+    PASEO_AX_EXTRA_BLOCKED_BUNDLES: mergedBundlesCsv,
+    PASEO_AX_EXTRA_BLOCKED_NAMES: mergedNamesCsv,
   };
 
   const [permRes, appsRes] = await Promise.all([
@@ -209,7 +218,9 @@ export async function runDiagnosticsCheck(settings?: AxSettings): Promise<Diagno
   };
 }
 
-export async function runRebuildBinary(): Promise<RebuildBinaryResult> {
+let inFlightRebuild: Promise<RebuildBinaryResult> | null = null;
+
+async function executeRebuildBinary(): Promise<RebuildBinaryResult> {
   const pluginRoot = resolvePluginRoot();
   if (process.platform !== "darwin") {
     return {
@@ -234,6 +245,7 @@ export async function runRebuildBinary(): Promise<RebuildBinaryResult> {
     timeoutMs: 120_000,
   });
 
+  invalidateBinaryCache();
   const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
   const binary = resolveAxHelperBinary(pluginRoot);
   const ok = res.exitCode === 0 && binary.executable;
@@ -243,4 +255,13 @@ export async function runRebuildBinary(): Promise<RebuildBinaryResult> {
     output: combined || (ok ? "Built ax-helper successfully." : (res.errorMessage ?? "Build failed.")),
     binaryPath: binary.executable ? binary.path : null,
   };
+}
+
+export function runRebuildBinary(): Promise<RebuildBinaryResult> {
+  if (!inFlightRebuild) {
+    inFlightRebuild = executeRebuildBinary().finally(() => {
+      inFlightRebuild = null;
+    });
+  }
+  return inFlightRebuild;
 }

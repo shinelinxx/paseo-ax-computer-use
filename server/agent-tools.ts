@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,11 +10,20 @@ import {
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { parseCsvList, type AxSettings } from "../shared/settings";
-import { resolveAxHelperBinary, resolvePluginRoot } from "./paths";
-import { getBlockedReason, normalizeCsvEnv, type ExtraBlockPolicy } from "./security";
+import {
+  getCachedAxHelperBinary,
+  getCachedPluginRoot,
+  invalidateBinaryCache,
+} from "./paths";
+import {
+  getBlockedReason,
+  mergeExtraBlockedEnv,
+  type ExtraBlockPolicy,
+} from "./security";
 
 const SNAPSHOT_TTL_MS = 120_000;
 const APP_CACHE_TTL_MS = 10_000;
+const MAX_SNAPSHOT_ENTRIES = 500;
 const SCREENSHOT_TMP_DIR = path.join(os.tmpdir(), "paseo-ax-computer-use");
 const MAX_CACHED_SCREENSHOTS = 30;
 
@@ -21,8 +31,13 @@ interface CachedAppEntry {
   pid: number;
   name: string;
   bundleId: string;
-  blocked: boolean;
-  blockedReason: string | null;
+}
+
+interface SnapshotRecord {
+  timestampMs: number;
+  snapshotId: string | null;
+  interactiveCount: number;
+  windowIndex: number;
 }
 
 interface HelperJsonResult {
@@ -43,15 +58,7 @@ interface HelperJsonResult {
   [key: string]: unknown;
 }
 
-const lastSnapshotBySessionPid = new Map<
-  string,
-  {
-    timestampMs: number;
-    snapshotId: string | null;
-    interactiveCount: number;
-    windowIndex: number;
-  }
->();
+const lastSnapshotBySessionPid = new Map<string, SnapshotRecord>();
 
 const appCache: {
   updatedAt: number;
@@ -60,6 +67,38 @@ const appCache: {
   updatedAt: 0,
   byPid: new Map(),
 };
+
+export function clearAgentSnapshots(agentId: string): void {
+  const prefix = `${agentId}:`;
+  for (const key of lastSnapshotBySessionPid.keys()) {
+    if (key.startsWith(prefix)) {
+      lastSnapshotBySessionPid.delete(key);
+    }
+  }
+}
+
+export function clearAllSnapshots(): void {
+  lastSnapshotBySessionPid.clear();
+  appCache.byPid.clear();
+  appCache.updatedAt = 0;
+}
+
+function pruneExpiredSnapshots(now = Date.now()): void {
+  for (const [key, entry] of lastSnapshotBySessionPid.entries()) {
+    if (now - entry.timestampMs > SNAPSHOT_TTL_MS) {
+      lastSnapshotBySessionPid.delete(key);
+    }
+  }
+  if (lastSnapshotBySessionPid.size > MAX_SNAPSHOT_ENTRIES) {
+    const excess = lastSnapshotBySessionPid.size - MAX_SNAPSHOT_ENTRIES;
+    let removed = 0;
+    for (const key of lastSnapshotBySessionPid.keys()) {
+      lastSnapshotBySessionPid.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
 
 function toolResult(payload: Record<string, unknown>, isError = false): AgentToolResult {
   return {
@@ -70,18 +109,54 @@ function toolResult(payload: Record<string, unknown>, isError = false): AgentToo
 }
 
 function buildExtraPolicy(values: AxSettings): ExtraBlockPolicy {
+  const mergedBundles = mergeExtraBlockedEnv(
+    process.env.PASEO_AX_EXTRA_BLOCKED_BUNDLES,
+    values.extraBlockedBundleIds,
+  );
+  const mergedNames = mergeExtraBlockedEnv(
+    process.env.PASEO_AX_EXTRA_BLOCKED_NAMES,
+    values.extraBlockedNames,
+  );
   return {
-    bundleIds: parseCsvList(values.extraBlockedBundleIds),
-    nameKeywords: parseCsvList(values.extraBlockedNames),
+    bundleIds: parseCsvList(mergedBundles),
+    nameKeywords: parseCsvList(mergedNames),
   };
 }
 
 function buildHelperEnv(values: AxSettings): NodeJS.ProcessEnv {
   return {
     ...process.env,
-    PASEO_AX_EXTRA_BLOCKED_BUNDLES: normalizeCsvEnv(values.extraBlockedBundleIds),
-    PASEO_AX_EXTRA_BLOCKED_NAMES: normalizeCsvEnv(values.extraBlockedNames),
+    PASEO_AX_EXTRA_BLOCKED_BUNDLES: mergeExtraBlockedEnv(
+      process.env.PASEO_AX_EXTRA_BLOCKED_BUNDLES,
+      values.extraBlockedBundleIds,
+    ),
+    PASEO_AX_EXTRA_BLOCKED_NAMES: mergeExtraBlockedEnv(
+      process.env.PASEO_AX_EXTRA_BLOCKED_NAMES,
+      values.extraBlockedNames,
+    ),
   };
+}
+
+function parseJsonWithFallback(raw: string): HelperJsonResult | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as HelperJsonResult;
+  } catch {
+    const lines = trimmed.split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        return JSON.parse(lines[i]) as HelperJsonResult;
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  }
+}
+
+function hasNullByte(args: readonly string[]): boolean {
+  return args.some((arg) => arg.includes("\0"));
 }
 
 function execHelper(
@@ -90,9 +165,25 @@ function execHelper(
   timeoutMs = 20_000,
   signal?: AbortSignal,
 ): Promise<HelperJsonResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      errorCode: "ABORTED",
+      message: "Operation aborted before starting ax-helper.",
+    });
+  }
+
+  if (hasNullByte(args)) {
+    return Promise.resolve({
+      ok: false,
+      errorCode: "INVALID_ARGUMENTS",
+      message: "Arguments must not contain NUL bytes (\\0).",
+    });
+  }
+
   return new Promise((resolve) => {
-    const pluginRoot = resolvePluginRoot();
-    const binary = resolveAxHelperBinary(pluginRoot);
+    const pluginRoot = getCachedPluginRoot();
+    const binary = getCachedAxHelperBinary();
     if (!binary.exists || !binary.executable) {
       resolve({
         ok: false,
@@ -103,37 +194,55 @@ function execHelper(
       return;
     }
 
-    execFile(
-      binary.path,
-      args,
-      {
-        cwd: pluginRoot,
-        env: buildHelperEnv(values),
-        timeout: timeoutMs,
-        maxBuffer: 32 * 1024 * 1024,
-        signal,
-      },
-      (error, stdout, stderr) => {
-        const rawOut = (stdout ?? "").trim();
-        if (rawOut) {
-          try {
-            const parsed = JSON.parse(rawOut) as HelperJsonResult;
+    try {
+      execFile(
+        binary.path,
+        args,
+        {
+          cwd: pluginRoot,
+          env: buildHelperEnv(values),
+          timeout: timeoutMs,
+          maxBuffer: 32 * 1024 * 1024,
+          signal,
+        },
+        (error, stdout, stderr) => {
+          const parsed = parseJsonWithFallback(stdout ?? "");
+          if (parsed) {
             resolve(parsed);
             return;
-          } catch {
-            // Fall through to structured error payload.
           }
-        }
-        resolve({
-          ok: false,
-          errorCode: error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT",
-          message:
-            (stderr ?? "").trim()
-            || error?.message
-            || "ax-helper produced empty or non-JSON output.",
-        });
-      },
-    );
+
+          const errCode = (error as NodeJS.ErrnoException | null)?.code;
+          if (errCode === "ENOENT") {
+            invalidateBinaryCache();
+          }
+
+          let errorCode = error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT";
+          if (error) {
+            if (error.name === "AbortError" || errCode === "ABORT_ERR") {
+              errorCode = "ABORTED";
+            } else if (errCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+              errorCode = "OUTPUT_TOO_LARGE";
+            } else if ((error as { killed?: boolean }).killed) {
+              errorCode = "HELPER_TIMEOUT";
+            }
+          }
+
+          const details = [error?.message, (stderr ?? "").trim()].filter(Boolean).join(" | ");
+          resolve({
+            ok: false,
+            errorCode,
+            message: details || "ax-helper produced empty or non-JSON output.",
+          });
+        },
+      );
+    } catch (err) {
+      resolve({
+        ok: false,
+        errorCode: "INVALID_ARGUMENTS",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 }
 
@@ -153,7 +262,7 @@ function applySecurityTagsToApps(
   });
 }
 
-function updateAppCacheFromList(apps: ReturnType<typeof applySecurityTagsToApps>) {
+function updateAppCacheFromList(apps: NonNullable<HelperJsonResult["apps"]>) {
   appCache.byPid.clear();
   for (const app of apps) {
     if (typeof app.pid !== "number") continue;
@@ -161,51 +270,82 @@ function updateAppCacheFromList(apps: ReturnType<typeof applySecurityTagsToApps>
       pid: app.pid,
       name: typeof app.name === "string" ? app.name : "",
       bundleId: typeof app.bundleId === "string" ? app.bundleId : "",
-      blocked: Boolean(app.blocked),
-      blockedReason: app.blockedReason ?? null,
     });
   }
   appCache.updatedAt = Date.now();
 }
 
-async function checkPidSecurityPolicy(
+/**
+ * Fast-path in-memory security check using warm appCache only (zero extra process spawns).
+ * Native ax-helper enforces the exact same policy authoritatively in O(1) via requireTargetApp().
+ */
+function checkWarmPidSecurityPolicy(
   pid: number,
   values: AxSettings,
-  signal?: AbortSignal,
-): Promise<{
+): {
   blocked: boolean;
   reason: string | null;
   appName: string | null;
   bundleId: string | null;
-}> {
-  const extraPolicy = buildExtraPolicy(values);
-  const now = Date.now();
+} {
   const cached = appCache.byPid.get(pid);
-  if (cached && now - appCache.updatedAt <= APP_CACHE_TTL_MS) {
-    const reason =
-      cached.blockedReason
-      ?? getBlockedReason({ name: cached.name, bundleId: cached.bundleId }, extraPolicy);
-    return reason
-      ? { blocked: true, reason, appName: cached.name, bundleId: cached.bundleId }
-      : { blocked: false, reason: null, appName: cached.name, bundleId: cached.bundleId };
+  if (!cached || Date.now() - appCache.updatedAt > APP_CACHE_TTL_MS) {
+    return { blocked: false, reason: null, appName: null, bundleId: null };
+  }
+  const extraPolicy = buildExtraPolicy(values);
+  const reason = getBlockedReason({ name: cached.name, bundleId: cached.bundleId }, extraPolicy);
+  return reason
+    ? { blocked: true, reason, appName: cached.name, bundleId: cached.bundleId }
+    : { blocked: false, reason: null, appName: cached.name, bundleId: cached.bundleId };
+}
+
+function resolveSafeScreenshotPath(
+  pid: number,
+  ext: string,
+  requestedOutputPath?: string,
+): { ok: true; targetPath: string; isDefault: boolean } | { ok: false; message: string } {
+  const realTmpRoot = fs.realpathSync(os.tmpdir());
+  const defaultDir = path.join(realTmpRoot, "paseo-ax-computer-use");
+
+  if (!requestedOutputPath || !requestedOutputPath.trim()) {
+    const rand = crypto.randomUUID().slice(0, 8);
+    return {
+      ok: true,
+      targetPath: path.join(defaultDir, `shot-${pid}-${Date.now()}-${rand}.${ext}`),
+      isDefault: true,
+    };
   }
 
-  const listRes = await execHelper(["list-apps", "--include-accessory"], values, 10_000, signal);
-  if (listRes?.ok && Array.isArray(listRes.apps)) {
-    const tagged = applySecurityTagsToApps(listRes.apps, extraPolicy);
-    updateAppCacheFromList(tagged);
-    const found = appCache.byPid.get(pid);
-    if (found) {
-      const reason =
-        found.blockedReason
-        ?? getBlockedReason({ name: found.name, bundleId: found.bundleId }, extraPolicy);
-      return reason
-        ? { blocked: true, reason, appName: found.name, bundleId: found.bundleId }
-        : { blocked: false, reason: null, appName: found.name, bundleId: found.bundleId };
+  const trimmed = requestedOutputPath.trim();
+  if (trimmed.includes("\0")) {
+    return { ok: false, message: "outputPath must not contain NUL bytes." };
+  }
+
+  const resolved = path.resolve(trimmed);
+  let canonicalParent: string;
+  try {
+    let probe = path.dirname(resolved);
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
     }
+    const realExisting = fs.realpathSync(probe);
+    canonicalParent = path.resolve(realExisting, path.relative(probe, path.dirname(resolved)));
+  } catch {
+    return { ok: false, message: `Invalid outputPath directory: ${requestedOutputPath}` };
   }
 
-  return { blocked: false, reason: null, appName: null, bundleId: null };
+  const canonicalTarget = path.join(canonicalParent, path.basename(resolved));
+  const relToTmp = path.relative(realTmpRoot, canonicalTarget);
+  if (relToTmp.startsWith("..") || path.isAbsolute(relToTmp) || relToTmp.length === 0) {
+    return {
+      ok: false,
+      message: `outputPath must stay inside temporary directory (${realTmpRoot}). Refusing to write to: ${canonicalTarget}`,
+    };
+  }
+
+  return { ok: true, targetPath: canonicalTarget, isDefault: false };
 }
 
 function pruneOldScreenshots() {
@@ -237,9 +377,7 @@ function pruneOldScreenshots() {
   }
 }
 
-export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
-  const extraPolicy = buildExtraPolicy(values);
-
+export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefinition[] {
   const axListAppsTool = defineAgentTool({
     name: "ax_list_apps",
     title: "AX List Apps",
@@ -252,6 +390,8 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
         .describe("Include accessory/menu-bar apps in addition to regular desktop apps."),
     }),
     async execute({ includeAccessory }, { signal }) {
+      const values = getSettings();
+      const extraPolicy = buildExtraPolicy(values);
       const args = ["list-apps"];
       if (includeAccessory) {
         args.push("--include-accessory");
@@ -293,7 +433,8 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
         .describe("Include non-interactive structural nodes in addition to interactive controls."),
     }),
     async execute({ pid, windowIndex, maxDepth, maxNodes, includeAll }, { agent, signal }) {
-      const sec = await checkPidSecurityPolicy(pid, values, signal);
+      const values = getSettings();
+      const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
           {
@@ -322,13 +463,18 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
         return toolResult(res, true);
       }
 
-      const key = `${agent.id}:${pid}`;
-      lastSnapshotBySessionPid.set(key, {
-        timestampMs: Date.now(),
+      const now = Date.now();
+      pruneExpiredSnapshots(now);
+      const actualWindowIndex =
+        typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? 0);
+      const record: SnapshotRecord = {
+        timestampMs: now,
         snapshotId: typeof res.snapshotId === "string" ? res.snapshotId : null,
         interactiveCount: typeof res.interactiveCount === "number" ? res.interactiveCount : 0,
-        windowIndex: typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? 0),
-      });
+        windowIndex: actualWindowIndex,
+      };
+      lastSnapshotBySessionPid.set(`${agent.id}:${pid}`, record);
+      lastSnapshotBySessionPid.set(`${agent.id}:${pid}:win:${actualWindowIndex}`, record);
 
       return toolResult(res, false);
     },
@@ -373,7 +519,8 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
       { pid, index, type, value, deltaX, deltaY, verifyDelayMs, windowIndex },
       { agent, signal },
     ) {
-      const sec = await checkPidSecurityPolicy(pid, values, signal);
+      const values = getSettings();
+      const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
           {
@@ -392,18 +539,24 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
       }
 
       if (values.requireSnapshotBeforeAction) {
-        const key = `${agent.id}:${pid}`;
+        const now = Date.now();
+        pruneExpiredSnapshots(now);
+        const key =
+          windowIndex !== undefined
+            ? `${agent.id}:${pid}:win:${windowIndex}`
+            : `${agent.id}:${pid}`;
         const last = lastSnapshotBySessionPid.get(key);
-        const ageMs = last ? Date.now() - last.timestampMs : Number.POSITIVE_INFINITY;
+        const ageMs = last ? now - last.timestampMs : Number.POSITIVE_INFINITY;
         if (!last || ageMs > SNAPSHOT_TTL_MS) {
+          const winHint = windowIndex !== undefined ? `, windowIndex=${windowIndex}` : "";
           return toolResult(
             {
               ok: false,
               command: "action",
               errorCode: "SNAPSHOT_REQUIRED",
               message: !last
-                ? `No ax_snapshot recorded for pid ${pid} in this session. Call ax_snapshot(pid=${pid}) first before calling ax_action.`
-                : `Last ax_snapshot for pid ${pid} is ${Math.round(ageMs / 1000)}s old (>120s). Call ax_snapshot(pid=${pid}) again to refresh element indices before ax_action.`,
+                ? `No ax_snapshot recorded for pid ${pid}${winHint} in this session. Call ax_snapshot(pid=${pid}${winHint}) first before calling ax_action.`
+                : `Last ax_snapshot for pid ${pid}${winHint} is ${Math.round(ageMs / 1000)}s old (>120s). Call ax_snapshot(pid=${pid}${winHint}) again to refresh element indices before ax_action.`,
               pid,
             },
             true,
@@ -433,7 +586,7 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
     name: "ax_screenshot",
     title: "AX Screenshot",
     description:
-      "Capture a background window screenshot of a macOS application by PID via ScreenCaptureKit without bringing it to the foreground. Saves the compressed image locally and returns outputPath + metadata for visual fallback inspection.",
+      "Capture a background window screenshot of a macOS application by PID via ScreenCaptureKit without bringing it to the foreground. Saves the compressed image locally in temp storage and returns outputPath + metadata for visual fallback inspection.",
     input: z.object({
       pid: z.number().int().positive().describe("Target application PID."),
       maxWidth: z.number().int().min(256).max(3840).optional().describe("Max image width in pixels (default 1280)."),
@@ -443,10 +596,11 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
       outputPath: z
         .string()
         .optional()
-        .describe("Optional output file path; defaults to /tmp/paseo-ax-computer-use/shot-<pid>-<ts>.<ext>."),
+        .describe("Optional output path inside OS temp directory; defaults to /tmp/paseo-ax-computer-use/shot-<pid>-<ts>-<id>.<ext>."),
     }),
     async execute({ pid, maxWidth, quality, format, windowIndex, outputPath }, { signal }) {
-      const sec = await checkPidSecurityPolicy(pid, values, signal);
+      const values = getSettings();
+      const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
           {
@@ -468,13 +622,21 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
       const resolvedQuality = quality ?? values.defaultJpegQuality;
       const resolvedFormat = format ?? "jpeg";
       const ext = resolvedFormat === "png" ? "png" : "jpg";
-      const targetPath =
-        outputPath && outputPath.trim().length > 0
-          ? path.resolve(outputPath.trim())
-          : path.join(SCREENSHOT_TMP_DIR, `shot-${pid}-${Date.now()}.${ext}`);
+      const safePath = resolveSafeScreenshotPath(pid, ext, outputPath);
+      if (!safePath.ok) {
+        return toolResult(
+          {
+            ok: false,
+            command: "screenshot",
+            errorCode: "INVALID_ARGUMENTS",
+            message: safePath.message,
+          },
+          true,
+        );
+      }
 
       try {
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        fs.mkdirSync(path.dirname(safePath.targetPath), { recursive: true });
       } catch {
         // Let ax-helper surface any path write failure.
       }
@@ -485,7 +647,7 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
         `--max-width=${resolvedMaxWidth}`,
         `--quality=${resolvedQuality}`,
         `--format=${resolvedFormat}`,
-        `--output=${targetPath}`,
+        `--output=${safePath.targetPath}`,
         "--no-base64",
       ];
       if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
@@ -495,14 +657,14 @@ export function createAxAgentTools(values: AxSettings): AgentToolDefinition[] {
         return toolResult(res, true);
       }
 
-      if (!outputPath) {
+      if (safePath.isDefault) {
         pruneOldScreenshots();
       }
 
       return toolResult(
         {
           ...res,
-          outputPath: targetPath,
+          outputPath: safePath.targetPath,
           hint: "Screenshot saved locally. Inspect the image with read_file(outputPath) or show it to the user via Inline UI Image(outputPath).",
         },
         false,

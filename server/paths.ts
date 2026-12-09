@@ -34,11 +34,13 @@ function isMatchingPluginRoot(dir: string): boolean {
   if (!isFile(manifestPath)) return false;
   try {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { id?: unknown };
-    if (parsed.id === "paseo-ax-computer-use") return true;
+    if (typeof parsed.id === "string") {
+      return parsed.id === "paseo-ax-computer-use";
+    }
   } catch {
-    // Fall through to structural check.
+    // Fall through to structural check only when manifest cannot be parsed.
   }
-  return isFile(path.join(dir, "mcp", "server.mjs"));
+  return isFile(path.join(dir, "mcp", "server.mjs")) && isFile(path.join(dir, "native", "ax-helper.swift"));
 }
 
 function walkUpForPluginRoot(startDir: string, maxDepth: number): string | null {
@@ -52,6 +54,14 @@ function walkUpForPluginRoot(startDir: string, maxDepth: number): string | null 
     current = parent;
   }
   return null;
+}
+
+let cachedPluginRoot: string | null = null;
+let cachedBinary: ResolvedBinary | null = null;
+
+export function invalidateBinaryCache(): void {
+  cachedPluginRoot = null;
+  cachedBinary = null;
 }
 
 export function resolvePluginRoot(): string {
@@ -71,11 +81,34 @@ export function resolvePluginRoot(): string {
   const fromCwd = walkUpForPluginRoot(process.cwd(), 3);
   if (fromCwd) return fromCwd;
 
+  const standardLocalDir = path.join(os.homedir(), ".local", "share", "paseo-plugins", "paseo-ax-computer-use");
+  if (isMatchingPluginRoot(standardLocalDir)) {
+    return standardLocalDir;
+  }
+
   try {
     return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   } catch {
     return process.cwd();
   }
+}
+
+export function getCachedPluginRoot(): string {
+  if (!cachedPluginRoot) {
+    cachedPluginRoot = resolvePluginRoot();
+  }
+  return cachedPluginRoot;
+}
+
+export function getCachedAxHelperBinary(): ResolvedBinary {
+  if (cachedBinary && cachedBinary.executable) {
+    return cachedBinary;
+  }
+  const resolved = resolveAxHelperBinary(getCachedPluginRoot());
+  if (resolved.executable) {
+    cachedBinary = resolved;
+  }
+  return resolved;
 }
 
 export function resolveMcpServerPath(pluginRoot = resolvePluginRoot()): string {

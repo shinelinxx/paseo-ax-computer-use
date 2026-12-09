@@ -12,7 +12,7 @@ import {
   SettingsSection,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { diagnosticsCheckRpc, rebuildBinaryRpc } from "../shared/rpc";
@@ -33,6 +33,18 @@ type SettingsDraft = Omit<
   defaultJpegQuality: string;
   defaultVerifyDelayMs: string;
 };
+
+function parseStrictInt(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return Number.NaN;
+  return Number.parseInt(trimmed, 10);
+}
+
+function parseStrictFloat(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return Number.NaN;
+  return Number.parseFloat(trimmed);
+}
 
 function toDraft(values: AxSettings): SettingsDraft {
   return {
@@ -86,7 +98,7 @@ export function AxSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
       <DiagnosticsPanel hostId={host.id} theme={theme} layout={layout} />
 
       {settings.status === "ready" ? (
-        <PreferencesPanel key={host.id} settings={settings} gap={gap} />
+        <PreferencesPanel key={host.id} hostId={host.id} settings={settings} gap={gap} />
       ) : (
         <SettingsSection title="AX Computer Use Settings">
           <SettingsCard>
@@ -147,6 +159,7 @@ function DiagnosticsPanel({
   });
 
   const data = diagnosticsQuery.data;
+  const diagFailed = diagnosticsQuery.isError && !data;
   const busy = diagnosticsQuery.isFetching || rebuildMutation.isPending;
 
   const binaryReady = Boolean(data?.binaryExists && data?.binaryExecutable);
@@ -163,23 +176,27 @@ function DiagnosticsPanel({
               ? `${data.binaryPath} (${data.binarySource})`
               : diagnosticsQuery.isPending
                 ? "Checking binary status..."
-                : "Unavailable"
+                : "Diagnostics RPC failed"
           }
         >
           <StatusBadge
             label={
               diagnosticsQuery.isPending
                 ? "Checking"
-                : binaryReady
-                  ? "Ready"
-                  : "Missing"
+                : diagFailed
+                  ? "Error"
+                  : binaryReady
+                    ? "Ready"
+                    : "Missing"
             }
             tone={
               diagnosticsQuery.isPending
                 ? "muted"
-                : binaryReady
-                  ? "success"
-                  : "danger"
+                : diagFailed
+                  ? "danger"
+                  : binaryReady
+                    ? "success"
+                    : "danger"
             }
             theme={theme}
           />
@@ -193,12 +210,14 @@ function DiagnosticsPanel({
             label={
               diagnosticsQuery.isPending
                 ? "Checking"
-                : axGranted
-                  ? "Granted"
-                  : "Not Granted"
+                : diagFailed
+                  ? "Unknown"
+                  : axGranted
+                    ? "Granted"
+                    : "Not Granted"
             }
             tone={
-              diagnosticsQuery.isPending
+              diagnosticsQuery.isPending || diagFailed
                 ? "muted"
                 : axGranted
                   ? "success"
@@ -216,12 +235,14 @@ function DiagnosticsPanel({
             label={
               diagnosticsQuery.isPending
                 ? "Checking"
-                : srGranted
-                  ? "Granted"
-                  : "Not Granted"
+                : diagFailed
+                  ? "Unknown"
+                  : srGranted
+                    ? "Granted"
+                    : "Not Granted"
             }
             tone={
-              diagnosticsQuery.isPending
+              diagnosticsQuery.isPending || diagFailed
                 ? "muted"
                 : srGranted
                   ? "success"
@@ -260,12 +281,14 @@ function DiagnosticsPanel({
             label={
               diagnosticsQuery.isPending
                 ? "Checking"
-                : data?.mcpServerExists
-                  ? "Ready"
-                  : "Missing"
+                : diagFailed
+                  ? "Unknown"
+                  : data?.mcpServerExists
+                    ? "Ready"
+                    : "Missing"
             }
             tone={
-              diagnosticsQuery.isPending
+              diagnosticsQuery.isPending || diagFailed
                 ? "muted"
                 : data?.mcpServerExists
                   ? "success"
@@ -325,7 +348,7 @@ function DiagnosticsPanel({
           onPress={() => rebuildMutation.mutate()}
         />
 
-        {rebuildMutation.data && (
+        {(rebuildMutation.data || rebuildMutation.isError) && (
           <View
             style={{
               padding: layout.compact ? 10 : 12,
@@ -333,26 +356,36 @@ function DiagnosticsPanel({
               marginBottom: 10,
               borderRadius: 8,
               borderWidth: 1,
-              borderColor: rebuildMutation.data.ok
-                ? theme.colors.statusSuccess
-                : theme.colors.statusDanger,
+              borderColor:
+                !rebuildMutation.isError && rebuildMutation.data?.ok
+                  ? theme.colors.statusSuccess
+                  : theme.colors.statusDanger,
               backgroundColor: theme.colors.surface1,
               gap: 4,
             }}
           >
             <Text
               style={{
-                color: rebuildMutation.data.ok
-                  ? theme.colors.statusSuccess
-                  : theme.colors.statusDanger,
+                color:
+                  !rebuildMutation.isError && rebuildMutation.data?.ok
+                    ? theme.colors.statusSuccess
+                    : theme.colors.statusDanger,
                 fontSize: 12,
                 fontWeight: "600",
               }}
             >
-              {rebuildMutation.data.ok ? "Rebuild succeeded" : "Rebuild failed"}
+              {!rebuildMutation.isError && rebuildMutation.data?.ok
+                ? "Rebuild succeeded"
+                : "Rebuild failed"}
             </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {rebuildMutation.data.output}
+            <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {(
+                rebuildMutation.isError
+                  ? rebuildMutation.error instanceof Error
+                    ? rebuildMutation.error.message
+                    : "Rebuild RPC failed or timed out."
+                  : (rebuildMutation.data?.output ?? "")
+              ).slice(0, 2000)}
             </Text>
           </View>
         )}
@@ -362,12 +395,15 @@ function DiagnosticsPanel({
 }
 
 function PreferencesPanel({
+  hostId,
   settings,
   gap,
 }: {
+  hostId: string;
   settings: ReadySettings;
   gap: number;
 }) {
+  const queryClient = useQueryClient();
   const [draft, setDraft] = useState<{ values: SettingsDraft; revision: string } | null>(null);
   const [formKey, setFormKey] = useState(0);
 
@@ -382,9 +418,9 @@ function PreferencesPanel({
     requireSnapshotBeforeAction: values.requireSnapshotBeforeAction,
     extraBlockedBundleIds: values.extraBlockedBundleIds,
     extraBlockedNames: values.extraBlockedNames,
-    defaultMaxWidth: Number(values.defaultMaxWidth),
-    defaultJpegQuality: Number(values.defaultJpegQuality),
-    defaultVerifyDelayMs: Number(values.defaultVerifyDelayMs),
+    defaultMaxWidth: parseStrictInt(values.defaultMaxWidth),
+    defaultJpegQuality: parseStrictFloat(values.defaultJpegQuality),
+    defaultVerifyDelayMs: parseStrictInt(values.defaultVerifyDelayMs),
   });
 
   const issues = parsed.success ? {} : parsed.error.flatten().fieldErrors;
@@ -409,6 +445,9 @@ function PreferencesPanel({
     if (!parsed.success || !draft || conflict || settings.saving) return;
     if (await settings.save(parsed.data, draft.revision)) {
       setDraft(null);
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-ax-computer-use", "diagnostics", hostId],
+      });
     }
   }
 

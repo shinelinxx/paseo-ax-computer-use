@@ -26,7 +26,11 @@ const DEFAULT_BLOCKED_BUNDLE_IDS = new Set([
   "co.zeit.hyper",
   "com.panic.prompt",
   "com.termius-dmg.mac",
+  "com.termius.mac",
   "com.tabby.tabby",
+  "org.tabby",
+  "com.raphaelamorim.rio",
+  "dev.commandline.waveterm",
   // Password Managers & Keychains
   "com.1password.1password",
   "com.agilebits.onepassword7",
@@ -41,10 +45,25 @@ const DEFAULT_BLOCKED_BUNDLE_IDS = new Set([
   "com.nordpass.macos",
   "com.roboform.mac",
   "com.keepersecurity.passwordmanager",
+  "me.proton.pass.electron",
+  "com.protonpass.mac",
+  "com.strongboxsafe.strongbox",
   // System Auth / Security Agents
   "com.apple.securityagent",
   "com.apple.localauthentication.uiagent",
   "com.apple.coreauthui",
+  "com.apple.loginwindow",
+  "com.apple.usernotificationcenter",
+  "com.apple.authorizationhost",
+  "com.apple.authkitui",
+]);
+
+const DEFAULT_BLOCKED_EXACT_NAMES = new Set([
+  "warp",
+  "kitty",
+  "终端",
+  "密码",
+  "passwords",
 ]);
 
 const DEFAULT_BLOCKED_NAME_KEYWORDS = [
@@ -53,27 +72,24 @@ const DEFAULT_BLOCKED_NAME_KEYWORDS = [
   "keepass",
   "keychain access",
   "钥匙串访问",
-  "passwords",
-  "密码",
   "lastpass",
   "dashlane",
   "nordpass",
   "enpass",
+  "proton pass",
+  "strongbox",
   "terminal",
-  "终端",
   "iterm",
   "ghostty",
   "alacritty",
-  "kitty",
   "wezterm",
-  "warp",
   "securityagent",
 ];
 
 function parseEnvList(raw) {
   if (!raw) return [];
   return raw
-    .split(/[,\n]+/)
+    .split(/[,\r\n]+/)
     .map((item) => item.trim().toLowerCase())
     .filter(Boolean);
 }
@@ -96,19 +112,42 @@ function parseFloatEnv(name, fallback, min, max) {
 
 const EXTRA_BLOCKED_BUNDLES = new Set(parseEnvList(process.env.PASEO_AX_EXTRA_BLOCKED_BUNDLES));
 const EXTRA_BLOCKED_NAMES = parseEnvList(process.env.PASEO_AX_EXTRA_BLOCKED_NAMES);
+const NORMALIZED_HELPER_ENV = {
+  ...process.env,
+  ...(EXTRA_BLOCKED_BUNDLES.size > 0
+    ? { PASEO_AX_EXTRA_BLOCKED_BUNDLES: Array.from(EXTRA_BLOCKED_BUNDLES).join(",") }
+    : {}),
+  ...(EXTRA_BLOCKED_NAMES.length > 0
+    ? { PASEO_AX_EXTRA_BLOCKED_NAMES: EXTRA_BLOCKED_NAMES.join(",") }
+    : {}),
+};
 const REQUIRE_SNAPSHOT = (process.env.PASEO_AX_REQUIRE_SNAPSHOT ?? "true").trim().toLowerCase() !== "false";
 const DEFAULT_MAX_WIDTH = parseIntEnv("PASEO_AX_MAX_WIDTH", 1280, 320, 2560);
 const DEFAULT_JPEG_QUALITY = parseFloatEnv("PASEO_AX_JPEG_QUALITY", 0.72, 0.2, 1.0);
 const DEFAULT_VERIFY_DELAY_MS = parseIntEnv("PASEO_AX_VERIFY_DELAY_MS", 150, 0, 3000);
 
-/** @type {Map<number, { timestampMs: number, snapshotId: string | null, interactiveCount: number, windowIndex: number }>} */
-const lastSnapshotByPid = new Map();
+/** @type {Map<string, { timestampMs: number, snapshotId: string | null, interactiveCount: number, windowIndex: number }>} */
+const lastSnapshotByKey = new Map();
 
-/** @type {{ updatedAt: number, byPid: Map<number, { pid: number, name: string, bundleId: string, blocked: boolean, blockedReason: string | null }> }} */
+/** @type {{ updatedAt: number, byPid: Map<number, { pid: number, name: string, bundleId: string }> }} */
 const appCache = {
   updatedAt: 0,
   byPid: new Map(),
 };
+
+/** @type {Set<import("node:child_process").ChildProcess>} */
+const activeChildren = new Set();
+
+/** @type {string | null} */
+let cachedBinPath = null;
+
+function pruneExpiredSnapshots(now = Date.now()) {
+  for (const [key, entry] of lastSnapshotByKey.entries()) {
+    if (now - entry.timestampMs > SNAPSHOT_TTL_MS) {
+      lastSnapshotByKey.delete(key);
+    }
+  }
+}
 
 function isExecutableFile(filePath) {
   try {
@@ -120,6 +159,9 @@ function isExecutableFile(filePath) {
 }
 
 function resolveAxHelperBinary() {
+  if (cachedBinPath) {
+    return cachedBinPath;
+  }
   const candidates = [];
   const envBin = process.env.PASEO_AX_HELPER_BIN?.trim();
   if (envBin) {
@@ -130,6 +172,7 @@ function resolveAxHelperBinary() {
 
   for (const candidate of candidates) {
     if (isExecutableFile(candidate)) {
+      cachedBinPath = candidate;
       return candidate;
     }
   }
@@ -148,13 +191,16 @@ function getJsBlockedReason(name, bundleId) {
   if (lowerBundle && EXTRA_BLOCKED_BUNDLES.has(lowerBundle)) {
     return `App blocked by PASEO_AX_EXTRA_BLOCKED_BUNDLES (bundleId: ${cleanBundle})`;
   }
+  if (lowerName && DEFAULT_BLOCKED_EXACT_NAMES.has(lowerName)) {
+    return `Sensitive app blocked by default security policy (matched app name: ${lowerName})`;
+  }
   for (const kw of DEFAULT_BLOCKED_NAME_KEYWORDS) {
-    if (lowerName === kw || lowerName.includes(kw)) {
+    if (lowerName.includes(kw)) {
       return `Sensitive app blocked by default security policy (matched keyword: ${kw})`;
     }
   }
   for (const kw of EXTRA_BLOCKED_NAMES) {
-    if (lowerName === kw || lowerName.includes(kw)) {
+    if (lowerName.includes(kw)) {
       return `App blocked by PASEO_AX_EXTRA_BLOCKED_NAMES (matched keyword: ${kw})`;
     }
   }
@@ -168,7 +214,33 @@ function jsonTextResult(payload, isError = false) {
   };
 }
 
+function parseJsonWithFallback(raw) {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        return JSON.parse(lines[i]);
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  }
+}
+
 function execHelper(args, timeoutMs = 20_000) {
+  if (args.some((arg) => arg.includes("\0"))) {
+    return Promise.resolve({
+      ok: false,
+      errorCode: "INVALID_ARGUMENTS",
+      message: "Arguments must not contain NUL bytes (\\0).",
+    });
+  }
+
   return new Promise((resolve) => {
     const binPath = resolveAxHelperBinary();
     if (!binPath) {
@@ -180,36 +252,48 @@ function execHelper(args, timeoutMs = 20_000) {
       return;
     }
 
-    execFile(
-      binPath,
-      args,
-      {
-        cwd: PLUGIN_DIR,
-        env: process.env,
-        timeout: timeoutMs,
-        maxBuffer: 32 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        const rawOut = (stdout ?? "").trim();
-        if (rawOut) {
-          try {
-            const parsed = JSON.parse(rawOut);
+    try {
+      const child = execFile(
+        binPath,
+        args,
+        {
+          cwd: PLUGIN_DIR,
+          env: NORMALIZED_HELPER_ENV,
+          timeout: timeoutMs,
+          maxBuffer: 32 * 1024 * 1024,
+        },
+        (error, stdout, stderr) => {
+          activeChildren.delete(child);
+          const parsed = parseJsonWithFallback(stdout);
+          if (parsed) {
             resolve(parsed);
             return;
-          } catch {
-            // Fall through to structured error payload.
           }
-        }
-        resolve({
-          ok: false,
-          errorCode: error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT",
-          message:
-            (stderr ?? "").trim()
-            || error?.message
-            || "ax-helper produced empty or non-JSON output.",
-        });
-      },
-    );
+          if (error?.code === "ENOENT") {
+            cachedBinPath = null;
+          }
+          let errorCode = error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT";
+          if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+            errorCode = "OUTPUT_TOO_LARGE";
+          } else if (error?.killed) {
+            errorCode = "HELPER_TIMEOUT";
+          }
+          const details = [error?.message, (stderr ?? "").trim()].filter(Boolean).join(" | ");
+          resolve({
+            ok: false,
+            errorCode,
+            message: details || "ax-helper produced empty or non-JSON output.",
+          });
+        },
+      );
+      activeChildren.add(child);
+    } catch (err) {
+      resolve({
+        ok: false,
+        errorCode: "INVALID_ARGUMENTS",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 }
 
@@ -221,8 +305,6 @@ function updateAppCacheFromList(apps) {
       pid: app.pid,
       name: app.name ?? "",
       bundleId: app.bundleId ?? "",
-      blocked: Boolean(app.blocked),
-      blockedReason: app.blockedReason ?? null,
     });
   }
   appCache.updatedAt = Date.now();
@@ -241,30 +323,19 @@ function applySecurityTagsToApps(apps) {
   });
 }
 
-async function checkPidSecurityPolicy(pid) {
-  const now = Date.now();
+/**
+ * Fast-path in-memory security check on warm appCache only (zero extra process spawns).
+ * Native ax-helper enforces the exact same policy authoritatively in O(1) via requireTargetApp().
+ */
+function checkWarmPidSecurityPolicy(pid) {
   const cached = appCache.byPid.get(pid);
-  if (cached && now - appCache.updatedAt <= APP_CACHE_TTL_MS) {
-    const reason = cached.blockedReason ?? getJsBlockedReason(cached.name, cached.bundleId);
-    return reason
-      ? { blocked: true, reason, appName: cached.name, bundleId: cached.bundleId }
-      : { blocked: false, reason: null, appName: cached.name, bundleId: cached.bundleId };
+  if (!cached || Date.now() - appCache.updatedAt > APP_CACHE_TTL_MS) {
+    return { blocked: false, reason: null, appName: null, bundleId: null };
   }
-
-  const listRes = await execHelper(["list-apps", "--include-accessory"], 10_000);
-  if (listRes?.ok && Array.isArray(listRes.apps)) {
-    const tagged = applySecurityTagsToApps(listRes.apps);
-    updateAppCacheFromList(tagged);
-    const found = appCache.byPid.get(pid);
-    if (found) {
-      const reason = found.blockedReason ?? getJsBlockedReason(found.name, found.bundleId);
-      return reason
-        ? { blocked: true, reason, appName: found.name, bundleId: found.bundleId }
-        : { blocked: false, reason: null, appName: found.name, bundleId: found.bundleId };
-    }
-  }
-
-  return { blocked: false, reason: null, appName: null, bundleId: null };
+  const reason = getJsBlockedReason(cached.name, cached.bundleId);
+  return reason
+    ? { blocked: true, reason, appName: cached.name, bundleId: cached.bundleId }
+    : { blocked: false, reason: null, appName: cached.name, bundleId: cached.bundleId };
 }
 
 const server = new McpServer({
@@ -323,7 +394,7 @@ server.registerTool(
     },
   },
   async ({ pid, windowIndex, maxDepth, maxNodes, includeAll }) => {
-    const sec = await checkPidSecurityPolicy(pid);
+    const sec = checkWarmPidSecurityPolicy(pid);
     if (sec.blocked) {
       return jsonTextResult(
         {
@@ -352,12 +423,17 @@ server.registerTool(
       return jsonTextResult(res, true);
     }
 
-    lastSnapshotByPid.set(pid, {
-      timestampMs: Date.now(),
+    const now = Date.now();
+    pruneExpiredSnapshots(now);
+    const actualWin = typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? 0);
+    const record = {
+      timestampMs: now,
       snapshotId: res.snapshotId ?? null,
       interactiveCount: typeof res.interactiveCount === "number" ? res.interactiveCount : 0,
-      windowIndex: typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? 0),
-    });
+      windowIndex: actualWin,
+    };
+    lastSnapshotByKey.set(String(pid), record);
+    lastSnapshotByKey.set(`${pid}:win:${actualWin}`, record);
 
     return jsonTextResult(res, false);
   },
@@ -400,7 +476,7 @@ server.registerTool(
     },
   },
   async ({ pid, index, type, value, deltaX, deltaY, verifyDelayMs, windowIndex }) => {
-    const sec = await checkPidSecurityPolicy(pid);
+    const sec = checkWarmPidSecurityPolicy(pid);
     if (sec.blocked) {
       return jsonTextResult(
         {
@@ -419,17 +495,21 @@ server.registerTool(
     }
 
     if (REQUIRE_SNAPSHOT) {
-      const last = lastSnapshotByPid.get(pid);
-      const ageMs = last ? Date.now() - last.timestampMs : Number.POSITIVE_INFINITY;
+      const now = Date.now();
+      pruneExpiredSnapshots(now);
+      const key = windowIndex !== undefined ? `${pid}:win:${windowIndex}` : String(pid);
+      const last = lastSnapshotByKey.get(key);
+      const ageMs = last ? now - last.timestampMs : Number.POSITIVE_INFINITY;
       if (!last || ageMs > SNAPSHOT_TTL_MS) {
+        const winHint = windowIndex !== undefined ? `, windowIndex=${windowIndex}` : "";
         return jsonTextResult(
           {
             ok: false,
             command: "action",
             errorCode: "SNAPSHOT_REQUIRED",
             message: !last
-              ? `No ax_snapshot recorded for pid ${pid} in this session. Call ax_snapshot(pid=${pid}) first before calling ax_action.`
-              : `Last ax_snapshot for pid ${pid} is ${Math.round(ageMs / 1000)}s old (>120s). Call ax_snapshot(pid=${pid}) again to refresh element indices before ax_action.`,
+              ? `No ax_snapshot recorded for pid ${pid}${winHint} in this session. Call ax_snapshot(pid=${pid}${winHint}) first before calling ax_action.`
+              : `Last ax_snapshot for pid ${pid}${winHint} is ${Math.round(ageMs / 1000)}s old (>120s). Call ax_snapshot(pid=${pid}${winHint}) again to refresh element indices before ax_action.`,
             pid,
           },
           true,
@@ -469,7 +549,7 @@ server.registerTool(
     },
   },
   async ({ pid, maxWidth, quality, format, windowIndex }) => {
-    const sec = await checkPidSecurityPolicy(pid);
+    const sec = checkWarmPidSecurityPolicy(pid);
     if (sec.blocked) {
       return jsonTextResult(
         {
@@ -501,8 +581,19 @@ server.registerTool(
     if (windowIndex !== undefined) args.push(`--window-index=${windowIndex}`);
 
     const res = await execHelper(args, 25_000);
-    if (!res?.ok || !res.base64) {
+    if (!res?.ok) {
       return jsonTextResult(res, true);
+    }
+    if (!res.base64) {
+      return jsonTextResult(
+        {
+          ok: false,
+          command: "screenshot",
+          errorCode: "MISSING_IMAGE_DATA",
+          message: "ax-helper succeeded but returned no base64 image payload.",
+        },
+        true,
+      );
     }
 
     const { base64, ...metadata } = res;
@@ -516,6 +607,29 @@ server.registerTool(
     };
   },
 );
+
+function cleanupChildren() {
+  for (const child of activeChildren) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+  activeChildren.clear();
+}
+
+process.on("SIGTERM", () => {
+  cleanupChildren();
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  cleanupChildren();
+  process.exit(0);
+});
+process.stdin.on("end", () => {
+  cleanupChildren();
+});
 
 async function main() {
   const transport = new StdioServerTransport();
