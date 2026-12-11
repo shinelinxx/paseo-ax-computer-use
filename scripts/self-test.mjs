@@ -1134,7 +1134,40 @@ async function main() {
         assert(keyRes.json.focusPreserved === true, "virtual-input press_key stole focus");
         assert(keyRes.json.mousePreserved === true, "virtual-input press_key moved mouse");
 
-        // 10c. Hard blacklist enforcement on virtual-input
+        // 10c. On-screen --show-cursor overlay regression check (ensures zero SIGSEGV double-free)
+        let visibleApp = state.apps.find((a) => !a.blocked && a.isActive) ?? state.apps.find((a) => !a.blocked && a.windowCount > 0);
+        let overlayVerified = false;
+        if (visibleApp) {
+          const visHover = await runAxHelper([
+            "virtual-input",
+            "--pid",
+            String(visibleApp.pid),
+            "--type",
+            "hover",
+            "--x",
+            "12",
+            "--y",
+            "12",
+            "--coordinate-space",
+            "window",
+            "--show-cursor",
+            "--verify-delay-ms",
+            "30",
+          ]);
+          assert(
+            visHover.code === 0 && visHover.json?.ok === true,
+            `On-screen --show-cursor overlay failed (code=${visHover.code}): ${visHover.stdout || visHover.stderr}`
+          );
+          assert(visHover.json.focusPreserved === true, "On-screen overlay hover stole focus");
+          assert(visHover.json.mousePreserved === true, "On-screen overlay hover moved physical mouse");
+          assert(
+            visHover.json.verified === false,
+            `Expected verified=false when hover caused no title/image change, got ${visHover.json.verified}`
+          );
+          overlayVerified = visHover.json.cursorShown === true;
+        }
+
+        // 10d. Hard blacklist enforcement on virtual-input
         const finder =
           state.apps.find((a) => a.bundleId.toLowerCase() === "com.apple.finder") ??
           state.apps.find((a) => !a.blocked && a.bundleId);
@@ -1148,7 +1181,7 @@ async function main() {
           `Expected APP_BLOCKED on virtual-input, got: ${blkVi.stdout}`
         );
 
-        return `wid=${state.textEditWindowId} click(coordSpace=screenshot, overlay=${clickRes.json.cursorShown})+type_text+press_key+APP_BLOCKED OK, focus/mouse preserved`;
+        return `wid=${state.textEditWindowId} click(coordSpace=screenshot)+type_text+press_key+overlay(shown=${overlayVerified},noSIGSEGV)+verifiedGuard+APP_BLOCKED OK, focus/mouse preserved`;
       },
       {
         skipIf: !state.textEditPid || !state.textEditWindowId

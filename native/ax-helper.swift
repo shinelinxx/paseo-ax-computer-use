@@ -2565,12 +2565,24 @@ private enum PrivateInputSPI {
             guard let psnPtr = psnBuf.baseAddress else { return false }
             guard getPSN(pid, psnPtr) == noErr else { return false }
 
-            // Minimal WindowServer synthetic focus-record (0x01 / 0x02) delivered only to target PSN
-            // without calling NSRunningApplication.activate() or raising the window over the user's workspace.
             var widLE = windowId.littleEndian
+
+            // 1. 0x0D synthetic process activation record (notifies target process only,
+            //    without calling NSRunningApplication.activate() or raising over the user's window).
+            var bytesActivate = [UInt8](repeating: 0, count: 0xf8)
+            bytesActivate[0x04] = 0xf8
+            bytesActivate[0x08] = 0x0d
+            bytesActivate[0x8a] = 0x01
+            withUnsafeBytes(of: &widLE) { raw in
+                for i in 0..<4 { bytesActivate[0x3c + i] = raw[i] }
+            }
+            let err0 = postRecord(psnPtr, &bytesActivate)
+
+            // 2. 0x01 & 0x02 Key Window focus records with required 0x20..<0x30 0xFF padding
             var bytes1 = [UInt8](repeating: 0, count: 0xf8)
             bytes1[0x04] = 0xf8
             bytes1[0x08] = 0x01
+            for offset in 0x20..<0x30 { bytes1[offset] = 0xff }
             bytes1[0x3a] = 0x10
             withUnsafeBytes(of: &widLE) { raw in
                 for i in 0..<4 { bytes1[0x3c + i] = raw[i] }
@@ -2580,12 +2592,13 @@ private enum PrivateInputSPI {
             var bytes2 = [UInt8](repeating: 0, count: 0xf8)
             bytes2[0x04] = 0xf8
             bytes2[0x08] = 0x02
+            for offset in 0x20..<0x30 { bytes2[offset] = 0xff }
             bytes2[0x3a] = 0x10
             withUnsafeBytes(of: &widLE) { raw in
                 for i in 0..<4 { bytes2[0x3c + i] = raw[i] }
             }
             let err2 = postRecord(psnPtr, &bytes2)
-            return err1 == .success || err2 == .success
+            return err0 == .success || err1 == .success || err2 == .success
         }
     }
 }
@@ -2642,6 +2655,7 @@ private final class VirtualCursorOverlayWindow: NSWindow {
 
 @MainActor
 private final class VirtualCursorOverlayController {
+    private static var appInitialized = false
     private var window: VirtualCursorOverlayWindow?
     private var cursorView: VirtualCursorView?
 
@@ -2653,7 +2667,11 @@ private final class VirtualCursorOverlayController {
 
     func show(at quartzPoint: CGPoint, showRipple: Bool = true, holdMs: Int = 140) -> Bool {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        if !Self.appInitialized {
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+            Self.appInitialized = true
+        }
 
         let size: CGFloat = 64.0
         let origin = appKitOrigin(forQuartzPoint: quartzPoint, size: size)
@@ -2666,6 +2684,8 @@ private final class VirtualCursorOverlayController {
                 backing: .buffered,
                 defer: false
             )
+            // Prevent AppKit from releasing the NSWindow on close (avoids ARC double-free SIGSEGV)
+            win.isReleasedWhenClosed = false
             win.isOpaque = false
             win.backgroundColor = .clear
             win.hasShadow = false
@@ -2701,9 +2721,9 @@ private final class VirtualCursorOverlayController {
 
     func close() {
         window?.orderOut(nil)
-        window?.close()
-        window = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         cursorView = nil
+        window = nil
     }
 }
 
@@ -2781,8 +2801,16 @@ private func isFocusedElementSecureTextField(pid: Int32) -> Bool {
     return subrole == "AXSecureTextField"
 }
 
+private func attachEventWindowNumber(event: CGEvent, windowId: UInt32) {
+    // Field 51 = kCGEventWindowNumber (required by AppKit / Qt QCocoaWindow for postToPid routing)
+    if let f51 = CGEventField(rawValue: 51) {
+        event.setIntegerValueField(f51, value: Int64(windowId))
+    }
+}
+
 private func attachWindowMetadata(event: CGEvent, windowId: UInt32, localPoint: CGPoint) {
     PrivateInputSPI.cgEventSetWindowLocation?(event, localPoint)
+    attachEventWindowNumber(event: event, windowId: windowId)
     if let f1 = CGEventField(rawValue: 91) {
         event.setIntegerValueField(f1, value: Int64(windowId))
     }
@@ -3073,8 +3101,6 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
         if let ctrl = overlayController {
             cursorShown = await MainActor.run { ctrl.show(at: sp, showRipple: true, holdMs: 120) }
         }
-        _ = postMouse(type: .mouseMoved, button: .left, screen: sp, local: lp, clickState: 0)
-        await asyncSleepMs(15)
         guard postMouse(type: .leftMouseDown, button: .left, screen: sp, local: lp, clickState: 1) else {
             emitError(command: command, code: "EVENT_POST_FAILED", message: "Failed to create leftMouseDown event.")
         }
@@ -3163,6 +3189,8 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
         }
         keyDown.flags = pk.flags
         keyUp.flags = pk.flags
+        attachEventWindowNumber(event: keyDown, windowId: winInfo.windowId)
+        attachEventWindowNumber(event: keyUp, windowId: winInfo.windowId)
         keyDown.postToPid(pid)
         await asyncSleepMs(25)
         keyUp.postToPid(pid)
@@ -3185,6 +3213,8 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
                     {
                         down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                         up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        attachEventWindowNumber(event: down, windowId: winInfo.windowId)
+                        attachEventWindowNumber(event: up, windowId: winInfo.windowId)
                         down.postToPid(pid)
                         await asyncSleepMs(10)
                         up.postToPid(pid)
@@ -3200,6 +3230,8 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
                 if let d = CGEvent(keyboardEventSource: source, virtualKey: sepCode, keyDown: true),
                    let u = CGEvent(keyboardEventSource: source, virtualKey: sepCode, keyDown: false)
                 {
+                    attachEventWindowNumber(event: d, windowId: winInfo.windowId)
+                    attachEventWindowNumber(event: u, windowId: winInfo.windowId)
                     d.postToPid(pid)
                     await asyncSleepMs(15)
                     u.postToPid(pid)
@@ -3255,6 +3287,8 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
         imageChanged = (bDig != aDig)
     }
 
+    let titleChanged = (windowTitleAfter != winInfo.title)
+    let verified = verifyImage ? ((imageChanged == true) || titleChanged) : titleChanged
     let focusPreserved = (frontBefore == frontAfter)
 
     emitJSON(VirtualInputResponse(
@@ -3272,7 +3306,7 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
         resolvedLocalPoint: localPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
         resolvedScreenPoint: screenPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
         verifyDelayMs: verifyDelayMs,
-        verified: true,
+        verified: verified,
         imageChanged: imageChanged,
         cursorShown: cursorShown,
         syntheticActivateSent: syntheticActivateSent,
