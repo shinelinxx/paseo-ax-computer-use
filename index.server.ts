@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   clearAgentSnapshots,
   clearAllSnapshots,
@@ -56,12 +56,14 @@ export default function contribute(server: PluginServerContext) {
       ? maybeSubscribable.subscribe((state) => {
           if (state.status === "ready" && state.values) {
             cachedSettings = state.values;
+          } else {
+            cachedSettings = null;
           }
         })
       : null;
 
   async function readLiveSettings(): Promise<AxSettings | null> {
-    if (cachedSettings) {
+    if (cachedSettings && unsubscribeSettings !== null) {
       return cachedSettings;
     }
     const state = await settings.read();
@@ -69,10 +71,12 @@ export default function contribute(server: PluginServerContext) {
       cachedSettings = state.values;
       return state.values;
     }
+    cachedSettings = null;
     return null;
   }
 
-  const getCurrentSettings = (): AxSettings => cachedSettings ?? fallbackDefaults;
+  const getCurrentSettings = async (): Promise<AxSettings> =>
+    (await readLiveSettings()) ?? fallbackDefaults;
 
   server.handle(diagnosticsCheckRpc, async () => {
     const state = await settings.read();
@@ -86,7 +90,7 @@ export default function contribute(server: PluginServerContext) {
     return runRebuildBinary();
   });
 
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+  const handleOpenBefore = async ({ request }: { request: PluginSessionOpenRequest }) => {
     if (process.platform !== "darwin") {
       return;
     }
@@ -146,7 +150,7 @@ export default function contribute(server: PluginServerContext) {
       }
     } else {
       const existingTools = Array.isArray(request.tools) ? request.tools : [];
-      const existingNames = new Set(existingTools.map((tool) => tool.name));
+      const existingNames = new Set(existingTools.map((tool: { name: string }) => tool.name));
       const hasAllTools = Array.from(AX_TOOL_NAMES).every((name) => existingNames.has(name));
       const toolsToAdd = hasAllTools
         ? []
@@ -160,7 +164,7 @@ export default function contribute(server: PluginServerContext) {
     let nextAppendSystemPrompt = request.appendSystemPrompt;
     if (values.appendSkillPrompt) {
       const existing = request.appendSystemPrompt ?? [];
-      const alreadyInjected = existing.some((entry) => entry.includes(AX_PROMPT_MARKER));
+      const alreadyInjected = existing.some((entry: string) => entry.includes(AX_PROMPT_MARKER));
       if (!alreadyInjected) {
         nextAppendSystemPrompt = [...existing, AX_SKILL_PROMPT];
         changed = true;
@@ -177,15 +181,29 @@ export default function contribute(server: PluginServerContext) {
       mcpServers: nextMcpServers,
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
-  });
+  };
 
-  const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
-    clearAgentSnapshots(agent.id);
-  });
+  const hasAddHook = typeof (server as { addHook?: unknown }).addHook === "function";
 
-  const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) => {
-    clearAgentSnapshots(agent.id);
-  });
+  const removeOpenHook = hasAddHook
+    ? server.addHook("agent.open.before", handleOpenBefore)
+    : server.before("agent.session_open", handleOpenBefore);
+
+  const removeCloseHook = hasAddHook
+    ? server.addHook("agent.close.after", async ({ agent }) => {
+        clearAgentSnapshots(agent.id);
+      })
+    : server.on("agent.closed", async ({ agent }) => {
+        clearAgentSnapshots(agent.id);
+      });
+
+  const removeArchiveHook = hasAddHook
+    ? server.addHook("agent.archive.after", async ({ agent }) => {
+        clearAgentSnapshots(agent.id);
+      })
+    : server.on("agent.archived", async ({ agent }) => {
+        clearAgentSnapshots(agent.id);
+      });
 
   return () => {
     if (typeof removeOpenHook === "function") removeOpenHook();

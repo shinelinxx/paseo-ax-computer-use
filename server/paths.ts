@@ -111,16 +111,55 @@ export function getCachedAxHelperBinary(): ResolvedBinary {
   return resolved;
 }
 
+function compareSemverDesc(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
 export function resolveNodeCommand(): { command: string; extraEnv?: Record<string, string> } {
   const execBase = path.basename(process.execPath).toLowerCase();
   if (execBase === "node" || execBase === "node.exe") {
     return { command: process.execPath };
   }
-  const candidates = [
+
+  const candidates: string[] = [];
+  const envPath = process.env.PATH ?? "";
+  for (const dir of envPath.split(path.delimiter)) {
+    if (dir) {
+      candidates.push(path.join(dir, "node"));
+    }
+  }
+
+  const home = os.homedir();
+  candidates.push(
     "/opt/homebrew/bin/node",
     "/usr/local/bin/node",
     "/usr/bin/node",
-  ];
+    path.join(home, ".volta", "bin", "node"),
+    path.join(home, ".local", "share", "mise", "shims", "node"),
+    path.join(home, ".asdf", "shims", "node"),
+    path.join(home, ".nodenv", "shims", "node"),
+    path.join(home, ".fnm", "current", "bin", "node"),
+  );
+
+  // Also inspect nvm installations (pick newest semver first)
+  const nvmDir = path.join(home, ".nvm", "versions", "node");
+  try {
+    if (fs.existsSync(nvmDir)) {
+      const versions = fs.readdirSync(nvmDir).sort(compareSemverDesc);
+      for (const ver of versions) {
+        candidates.push(path.join(nvmDir, ver, "bin", "node"));
+      }
+    }
+  } catch {
+    // Ignore nvm probe failures
+  }
+
   for (const candidate of candidates) {
     if (isExecutableFile(candidate)) {
       return { command: candidate };

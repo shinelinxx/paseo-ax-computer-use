@@ -38,8 +38,9 @@ flowchart LR
                                    v
 +-----------------------------------------------------------------------+
 |  MCP Server: node <pluginDir>/mcp/server.mjs                          |
-|  - 4 Tools: ax_list_apps, ax_snapshot, ax_action, ax_screenshot       |
-|  - Read-Before-Act Guard (SNAPSHOT_REQUIRED)                          |
+|  - 5 Tools: ax_list_apps, ax_snapshot, ax_action, ax_screenshot,      |
+|             ax_virtual_input                                          |
+|  - Read-Before-Act & Screenshot-Before-Act Guards                     |
 |  - Security Blacklist (APP_BLOCKED)                                   |
 +----------------------------------+------------------------------------+
                                    | execFile + JSON stdout
@@ -162,7 +163,7 @@ export PASEO_AX_EXTRA_BLOCKED_NAMES="alipay,corporate-vpn"
 
 ## 独立 MCP 接入配置 (Standalone MCP Registration)
 
-在 **Paseo** 中安装本插件后，4 个 `ax_*` 工具（通过 Paseo `defineAgentTool` 桥接，零配置兼容 Antigravity / Codex / Claude Code / OpenCode）与操作规范会自动注入会话，无需额外配置。若要在独立外部 AI 客户端中复用标准 stdio MCP（`mcp/server.mjs`），请将下方 `<PLUGIN_DIR>` 替换为本仓库绝对路径（例如 `/Users/<your-user>/.local/share/paseo-plugins/paseo-ax-computer-use`）。
+在 **Paseo** 中安装本插件后，5 个 `ax_*` 工具（通过 Paseo `defineAgentTool` 桥接，并对 OpenCode 自动回退注入 `mcpServers`，零配置兼容 Antigravity / Codex / Claude Code / OpenCode）与操作规范会自动注入会话，无需额外配置。若要在独立外部 AI 客户端中复用标准 stdio MCP（`mcp/server.mjs`），请将下方 `<PLUGIN_DIR>` 替换为本仓库绝对路径（例如 `/Users/<your-user>/.local/share/paseo-plugins/paseo-ax-computer-use`）。
 
 ### Antigravity CLI (`~/.gemini/config/mcp_config.json`)
 
@@ -249,7 +250,7 @@ node scripts/self-test.mjs
 node scripts/self-test.mjs --json /tmp/paseo-ax-selftest-report.json
 ```
 
-### 自检用例清单 (TC-01 ~ TC-09)
+### 自检用例清单 (TC-01 ~ TC-10)
 
 | 编号 | 测试项 | 验证要点 |
 | :--- | :--- | :--- |
@@ -258,7 +259,8 @@ node scripts/self-test.mjs --json /tmp/paseo-ax-selftest-report.json
 | **TC-03** | 应用发现 (`list-apps`) | 调用 `ax-helper list-apps`，验证返回完整应用列表结构（`name`, `bundleId`, `pid`, `isActive`, `blocked`）。 |
 | **TC-04** | 安全黑名单 (Swift 层) | 通过 `PASEO_AX_EXTRA_BLOCKED_BUNDLES=com.apple.finder`（及当前运行中的内置黑名单应用）验证 `snapshot`、`action`、`screenshot` 全部返回 `APP_BLOCKED`。 |
 | **TC-05** | 后台窗口生命周期与语义树 | 通过 `open -g -a TextEdit <tmpfile>` 后台打开多行临时文档，验证前台焦点未变化，`snapshot` 成功检出可写 `AXTextArea` 与 `AXScrollArea`，且 `focusPreserved && mousePreserved`。 |
-| **TC-06** | 后台动作 + 150ms 闭环校验 | 后台测试 TextEdit `set-value`（校验 `verified === true` 与 `changedFields` 包含 `"value"`）、`scroll` 滚动，并后台启动 Calculator 测试 `press`（校验 `ok`、`focusPreserved`、`mousePreserved`）。 |
+| **TC-06** | 后台动作 + 150ms 闭环校验 | 后台测试 TextEdit `set-value`（校验 `verified === true` 与 `changedFields` 包含 `"value"`）、纵向与纯横向 `scroll` 滚动，并后台启动 Calculator 测试 `press`（校验 `ok`、`focusPreserved`、`mousePreserved`）。 |
 | **TC-07** | 后台 / 遮挡窗口截屏 | 对后台被遮挡的 TextEdit 窗口执行 `ax-helper screenshot`，校验 `mimeType === "image/jpeg"`、`width <= 800`、`bytes > 1000`、JPEG 魔数 `FF D8 FF` 以及零焦点/鼠标干扰。 |
-| **TC-08** | MCP Stdio JSON-RPC 端到端 | 拉起 `node mcp/server.mjs`，走完 `initialize` → `tools/list`（精确 4 工具）→ `ax_list_apps` → **未读树先 `ax_action` 触发 `SNAPSHOT_REQUIRED`** → `ax_snapshot` → `ax_action` → `ax_screenshot`（文本+有效 JPEG image 块）→ 黑名单拦截 `APP_BLOCKED`。 |
+| **TC-08** | MCP Stdio JSON-RPC 端到端 | 拉起 `node mcp/server.mjs`，走完 `initialize` → `tools/list`（精确 5 工具）→ `ax_list_apps` → `SNAPSHOT_REQUIRED` / `SCREENSHOT_REQUIRED`（含跨窗口隔离）守卫 → `ax_snapshot` → `ax_action` → `ax_screenshot`（文本+有效 JPEG image 块）→ `ax_virtual_input` → 黑名单拦截 `APP_BLOCKED`。 |
 | **TC-09** | Paseo 插件健康度 | 运行 `npm run typecheck` 通过，并校验 `paseo plugin ls --json` 中 `paseo-ax-computer-use` 状态为 `running` 且无错误。 |
+| **TC-10** | 虚拟指针、键盘与叠层回归 | 校验 `virtual-input` 后台点击（`coordinateSpace=screenshot` + `windowId` 对齐）、`type_text`（含 CRLF 与跨 16-unit UTF-16 代理对 Emoji）、`press_key`（含 `plus`）、屏幕上实窗 `--show-cursor` 防 SIGSEGV 回归、`verified` 语义及黑名单 `APP_BLOCKED`。 |

@@ -63,6 +63,14 @@ function parseJsonSafe<T>(raw: string): T | null {
   try {
     return JSON.parse(trimmed) as T;
   } catch {
+    const lines = trimmed.split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        return JSON.parse(lines[i]) as T;
+      } catch {
+        // continue
+      }
+    }
     return null;
   }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Paseo AX Computer Use — Real-Machine End-to-End Self-Test Suite (TC-01 ~ TC-09)
+ * Paseo AX Computer Use — Real-Machine End-to-End Self-Test Suite (TC-01 ~ TC-10)
  *
  * Pure Node.js ESM with zero external dependencies.
  * Guarantees non-intrusive background execution:
@@ -689,6 +689,29 @@ async function main() {
         assert(scrollRes.json.focusPreserved === true, "scroll stole foreground focus");
         assert(scrollRes.json.mousePreserved === true, "scroll moved mouse cursor");
 
+        // 6b2. Horizontal-only scroll must NOT secretly apply default deltaY=3
+        const horizRes = await runAxHelper([
+          "action",
+          "--pid",
+          String(state.textEditPid),
+          "--window-index",
+          String(state.textEditWindowIndex),
+          "--index",
+          String(state.scrollAreaIndex),
+          "--type",
+          "scroll",
+          "--delta-x",
+          "1",
+          "--verify-delay-ms",
+          "80",
+        ]);
+        if (horizRes.json?.beforeScroll?.vertical != null && horizRes.json?.afterScroll?.vertical != null) {
+          assert(
+            Math.abs(horizRes.json.afterScroll.vertical - horizRes.json.beforeScroll.vertical) < 0.001,
+            `Horizontal-only scroll unexpectedly moved vertical scrollbar: ${horizRes.json.beforeScroll.vertical} -> ${horizRes.json.afterScroll.vertical}`
+          );
+        }
+
         // 6c. press in background using Calculator (zero focus stealing)
         let pressSummary = "press=skipped";
         const focusBeforeCalc = await getFrontmostSnapshot();
@@ -976,6 +999,21 @@ async function main() {
           assert(viRes.json?.focusPreserved === true, "MCP ax_virtual_input stole focus");
           assert(viRes.json?.mousePreserved === true, "MCP ax_virtual_input moved mouse");
 
+          // (f3) Cross-window guard: uncaptured windowId MUST NOT inherit another window's screenshot
+          const crossWinGuard = await client.callTool("ax_virtual_input", {
+            pid: state.textEditPid,
+            windowId: 999999999,
+            type: "hover",
+            x: 20,
+            y: 20,
+            coordinateSpace: "screenshot",
+          });
+          assert(crossWinGuard.isError === true, "Cross-window screenshot guard did not set isError=true");
+          assert(
+            crossWinGuard.json?.errorCode === "SCREENSHOT_REQUIRED",
+            `Expected SCREENSHOT_REQUIRED for uncaptured windowId, got: ${crossWinGuard.text}`
+          );
+
           // (g) Blacklist test via MCP (live blocked app if available, plus deterministic Finder override)
           const liveBlocked = state.apps.find((a) => a.blocked);
           if (liveBlocked) {
@@ -1051,7 +1089,8 @@ async function main() {
       const lsRes = await execFileAsync("paseo", paseoArgs);
       assert(lsRes.code === 0, `paseo plugin ls failed: ${lsRes.stderr || lsRes.stdout}`);
 
-      const list = parseJsonOutput(lsRes.stdout);
+      const rawList = parseJsonOutput(lsRes.stdout);
+      const list = Array.isArray(rawList) ? rawList : (Array.isArray(rawList?.plugins) ? rawList.plugins : null);
       assert(Array.isArray(list), `Unexpected paseo plugin ls JSON: ${lsRes.stdout.slice(0, 200)}`);
 
       const entry = list.find((p) => p && p.id === PLUGIN_ID);
@@ -1099,7 +1138,7 @@ async function main() {
         assert(clickRes.json.focusPreserved === true, "virtual-input click stole foreground focus");
         assert(clickRes.json.mousePreserved === true, "virtual-input click moved physical mouse");
 
-        // 10b. Background type_text & press_key without touching clipboard or focus
+        // 10b. Background type_text (including CRLF + Emoji straddling 16-unit UTF-16 chunk boundary) & press_key
         const typeRes = await runAxHelper([
           "virtual-input",
           "--pid",
@@ -1109,7 +1148,7 @@ async function main() {
           "--type",
           "type_text",
           "--text",
-          " [VirtualInputOK]",
+          "0123456789abcde🚀\r\n[VirtualInputOK]",
           "--verify-delay-ms",
           "80",
         ]);
@@ -1134,8 +1173,29 @@ async function main() {
         assert(keyRes.json.focusPreserved === true, "virtual-input press_key stole focus");
         assert(keyRes.json.mousePreserved === true, "virtual-input press_key moved mouse");
 
+        // 10b2. Verify '+' / 'plus' key parsing does not fail with INVALID_ARGUMENTS
+        const plusKeyRes = await runAxHelper([
+          "virtual-input",
+          "--pid",
+          String(state.textEditPid),
+          "--window-id",
+          String(state.textEditWindowId),
+          "--type",
+          "press_key",
+          "--key",
+          "shift+plus",
+          "--verify-delay-ms",
+          "30",
+        ]);
+        assert(plusKeyRes.code === 0 && plusKeyRes.json?.ok === true, `virtual-input press_key shift+plus failed: ${plusKeyRes.stdout || plusKeyRes.stderr}`);
+        assert(plusKeyRes.json.focusPreserved === true, "virtual-input shift+plus stole focus");
+        assert(plusKeyRes.json.mousePreserved === true, "virtual-input shift+plus moved mouse");
+
         // 10c. On-screen --show-cursor overlay regression check (ensures zero SIGSEGV double-free)
-        let visibleApp = state.apps.find((a) => !a.blocked && a.isActive) ?? state.apps.find((a) => !a.blocked && a.windowCount > 0);
+        let visibleApp =
+          state.apps.find((a) => !a.blocked && a.isActive && a.windowCount > 0) ??
+          state.apps.find((a) => !a.blocked && !a.isHidden && a.windowCount > 0) ??
+          state.apps.find((a) => !a.blocked && a.windowCount > 0);
         let overlayVerified = false;
         if (visibleApp) {
           const visHover = await runAxHelper([

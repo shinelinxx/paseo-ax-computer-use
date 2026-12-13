@@ -20,6 +20,13 @@ const en = {
     detectedAppsFrontmost: "{{os}} · Frontmost: {{app}}",
     detectedAppsCount: "{{visible}} visible / {{blocked}} blocked",
     mcpServerLabel: "MCP Server Script",
+    hintNonMacOS: "AX Computer Use requires macOS (Darwin).",
+    hintBinaryMissing:
+      "Swift helper binary is missing or not executable. Click Rebuild Binary to compile native/ax-helper.swift.",
+    hintAxDenied:
+      "Enable Accessibility for Paseo (or your host terminal) in System Settings -> Privacy & Security -> Accessibility.",
+    hintSrDenied:
+      "Enable Screen Recording for Paseo (or your host terminal) in System Settings -> Privacy & Security -> Screen Recording, then restart Paseo.",
     rpcError: "Failed to query daemon diagnostics RPC.",
     recheckLabel: "Re-check Permissions & Status",
     recheckHint: "Run check-permissions and list-apps against the local daemon host.",
@@ -122,6 +129,13 @@ const zhCN: WidenedResource<typeof en> = {
     detectedAppsFrontmost: "{{os}} · 当前前台：{{app}}",
     detectedAppsCount: "{{visible}} 个可操控 / {{blocked}} 个已拦截",
     mcpServerLabel: "独立 MCP Server 脚本",
+    hintNonMacOS: "AX 后台电脑操控插件仅支持 macOS（Darwin）系统。",
+    hintBinaryMissing:
+      "Swift 原生执行器缺失或无执行权限，请点击「重新编译」编译 native/ax-helper.swift。",
+    hintAxDenied:
+      "请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选 Paseo（或当前终端）后重试。",
+    hintSrDenied:
+      "请前往「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Paseo（或当前终端）并重启 Paseo。",
     rpcError: "无法请求守护进程诊断 RPC。",
     recheckLabel: "重新检测权限与状态",
     recheckHint: "在当前主机上重新执行 check-permissions 与 list-apps。",

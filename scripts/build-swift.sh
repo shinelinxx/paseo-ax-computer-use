@@ -38,23 +38,25 @@ SRC_HASH="$(shasum -a 256 "${SRC_FILE}" | awk '{print $1}')"
 SWIFT_VER="$(swiftc --version 2>/dev/null | head -n 1)"
 COMPOSITE_HASH="$(printf '%s\n%s\n%s\n' "${SRC_HASH}" "${ARCH}" "${SWIFT_VER}" | shasum -a 256 | awk '{print $1}')"
 
+TMP_BIN="${CACHE_BIN}.tmp.$$"
+HASH_TMP="${CACHE_HASH_FILE}.tmp.$$"
+LOCAL_TMP="${LOCAL_BIN}.tmp.$$"
+trap 'rm -f "${TMP_BIN}" "${HASH_TMP}" "${LOCAL_TMP}"' EXIT
+
 if [[ "${FORCE_REBUILD}" -eq 0 && -x "${CACHE_BIN}" && -f "${CACHE_HASH_FILE}" ]]; then
   EXISTING_HASH="$(cat "${CACHE_HASH_FILE}")"
   if [[ "${EXISTING_HASH}" == "${COMPOSITE_HASH}" ]]; then
-    LOCAL_TMP="${LOCAL_BIN}.tmp.$$"
-    cp -f "${CACHE_BIN}" "${LOCAL_TMP}"
-    chmod 755 "${LOCAL_TMP}"
-    mv -f "${LOCAL_TMP}" "${LOCAL_BIN}"
+    if [[ ! -x "${LOCAL_BIN}" ]] || ! cmp -s "${CACHE_BIN}" "${LOCAL_BIN}"; then
+      cp -f "${CACHE_BIN}" "${LOCAL_TMP}"
+      chmod 755 "${LOCAL_TMP}"
+      mv -f "${LOCAL_TMP}" "${LOCAL_BIN}"
+    fi
     echo "[paseo-ax-computer-use] Using cached ax-helper binary (${ARCH}, sha256=${COMPOSITE_HASH:0:12})."
     exit 0
   fi
 fi
 
 echo "[paseo-ax-computer-use] Compiling native/ax-helper.swift (${ARCH})..."
-TMP_BIN="${CACHE_BIN}.tmp.$$"
-HASH_TMP="${CACHE_HASH_FILE}.tmp.$$"
-LOCAL_TMP="${LOCAL_BIN}.tmp.$$"
-trap 'rm -f "${TMP_BIN}" "${HASH_TMP}" "${LOCAL_TMP}"' EXIT
 
 swiftc \
   -O \

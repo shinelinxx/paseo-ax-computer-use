@@ -173,6 +173,19 @@ function DiagnosticsPanel({
   const axGranted = Boolean(data?.permissions.accessibility);
   const srGranted = Boolean(data?.permissions.screenRecording);
 
+  const localizedHints: string[] = [];
+  if (data) {
+    if (!data.isMacOS) {
+      localizedHints.push(t("diagnostics.hintNonMacOS"));
+    } else if (!binaryReady) {
+      localizedHints.push(t("diagnostics.hintBinaryMissing"));
+    } else {
+      if (!axGranted) localizedHints.push(t("diagnostics.hintAxDenied"));
+      if (!srGranted) localizedHints.push(t("diagnostics.hintSrDenied"));
+    }
+  }
+  const displayHint = localizedHints.length > 0 ? localizedHints.join(" ") : null;
+
   const osLabel = data?.osVersion ?? data?.platform ?? "";
 
   return (
@@ -315,7 +328,7 @@ function DiagnosticsPanel({
           />
         </SettingsRow>
 
-        {(data?.hint || data?.error || diagnosticsQuery.isError) && (
+        {(displayHint || data?.error || diagnosticsQuery.isError) && (
           <View
             style={{
               padding: layout.compact ? 10 : 12,
@@ -331,9 +344,9 @@ function DiagnosticsPanel({
               gap: 4,
             }}
           >
-            {data?.hint ? (
+            {displayHint ? (
               <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                {data.hint}
+                {displayHint}
               </Text>
             ) : null}
             {data?.error ? (

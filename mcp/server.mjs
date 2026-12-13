@@ -11,6 +11,7 @@ import { z } from "zod";
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SNAPSHOT_TTL_MS = 120_000;
 const APP_CACHE_TTL_MS = 10_000;
+const MAX_SNAPSHOT_ENTRIES = 500;
 
 const DEFAULT_BLOCKED_BUNDLE_IDS = new Set([
   // Terminals & Shells
@@ -140,7 +141,7 @@ const VIRTUAL_POINTER_TYPES = new Set([
 /** @type {Map<string, { timestampMs: number, snapshotId: string | null, interactiveCount: number, windowIndex: number, windowId: number | null }>} */
 const lastSnapshotByKey = new Map();
 
-/** @type {Map<string, { timestampMs: number, windowId: number | null, width: number, height: number }>} */
+/** @type {Map<string, { timestampMs: number, windowId: number | null, windowIndex: number | null, width: number, height: number }>} */
 const lastScreenshotByKey = new Map();
 
 /** @type {{ updatedAt: number, byPid: Map<number, { pid: number, name: string, bundleId: string }> }} */
@@ -164,6 +165,24 @@ function pruneExpiredSnapshots(now = Date.now()) {
   for (const [key, entry] of lastScreenshotByKey.entries()) {
     if (now - entry.timestampMs > SNAPSHOT_TTL_MS) {
       lastScreenshotByKey.delete(key);
+    }
+  }
+  if (lastSnapshotByKey.size > MAX_SNAPSHOT_ENTRIES) {
+    const excess = lastSnapshotByKey.size - MAX_SNAPSHOT_ENTRIES;
+    let removed = 0;
+    for (const key of lastSnapshotByKey.keys()) {
+      lastSnapshotByKey.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+  if (lastScreenshotByKey.size > MAX_SNAPSHOT_ENTRIES) {
+    const excess = lastScreenshotByKey.size - MAX_SNAPSHOT_ENTRIES;
+    let removed = 0;
+    for (const key of lastScreenshotByKey.keys()) {
+      lastScreenshotByKey.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
     }
   }
 }
@@ -283,21 +302,31 @@ function execHelper(args, timeoutMs = 20_000) {
         },
         (error, stdout, stderr) => {
           activeChildren.delete(child);
+          const errSignal = error?.signal ?? null;
+          const wasKilled = Boolean(error?.killed);
+          if (error?.code === "ENOENT" || error?.code === "EACCES") {
+            cachedBinPath = null;
+          }
           const parsed = parseJsonWithFallback(stdout);
-          if (parsed) {
+          if (parsed && (!errSignal || parsed.ok === false)) {
             resolve(parsed);
             return;
-          }
-          if (error?.code === "ENOENT") {
-            cachedBinPath = null;
           }
           let errorCode = error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT";
           if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
             errorCode = "OUTPUT_TOO_LARGE";
-          } else if (error?.killed) {
+          } else if (wasKilled) {
             errorCode = "HELPER_TIMEOUT";
+          } else if (errSignal) {
+            errorCode = "HELPER_CRASHED";
           }
-          const details = [error?.message, (stderr ?? "").trim()].filter(Boolean).join(" | ");
+          const details = [
+            errSignal && !wasKilled ? `signal=${errSignal}` : "",
+            error?.message,
+            (stderr ?? "").trim(),
+          ]
+            .filter(Boolean)
+            .join(" | ");
           resolve({
             ok: false,
             errorCode,
@@ -639,15 +668,20 @@ server.registerTool(
     const now = Date.now();
     pruneExpiredSnapshots(now);
     const actualWid = typeof res.windowId === "number" ? res.windowId : (windowId ?? null);
+    const actualWinIdx = typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? null);
     const shotRec = {
       timestampMs: now,
       windowId: actualWid,
+      windowIndex: actualWinIdx,
       width: typeof res.width === "number" ? res.width : 0,
       height: typeof res.height === "number" ? res.height : 0,
     };
     lastScreenshotByKey.set(String(pid), shotRec);
     if (actualWid !== null) {
       lastScreenshotByKey.set(`${pid}:wid:${actualWid}`, shotRec);
+    }
+    if (actualWinIdx !== null) {
+      lastScreenshotByKey.set(`${pid}:win:${actualWinIdx}`, shotRec);
     }
 
     const { base64, ...metadata } = res;
@@ -766,13 +800,23 @@ server.registerTool(
     const isPointerAction = VIRTUAL_POINTER_TYPES.has(type);
     const now = Date.now();
     pruneExpiredSnapshots(now);
-    const shotKey = windowId !== undefined ? `${pid}:wid:${windowId}` : String(pid);
-    const lastShot = lastScreenshotByKey.get(shotKey) ?? lastScreenshotByKey.get(String(pid));
+    const shotKey =
+      windowId !== undefined
+        ? `${pid}:wid:${windowId}`
+        : windowIndex !== undefined
+          ? `${pid}:win:${windowIndex}`
+          : String(pid);
+    const lastShot = lastScreenshotByKey.get(shotKey);
 
     if (isPointerAction && REQUIRE_SCREENSHOT) {
       const ageMs = lastShot ? now - lastShot.timestampMs : Number.POSITIVE_INFINITY;
       if (!lastShot || ageMs > SNAPSHOT_TTL_MS) {
-        const winHint = windowId !== undefined ? `, windowId=${windowId}` : "";
+        const winHint =
+          windowId !== undefined
+            ? `, windowId=${windowId}`
+            : windowIndex !== undefined
+              ? `, windowIndex=${windowIndex}`
+              : "";
         return jsonTextResult(
           {
             ok: false,

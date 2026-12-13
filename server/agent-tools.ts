@@ -24,7 +24,6 @@ import {
 const SNAPSHOT_TTL_MS = 120_000;
 const APP_CACHE_TTL_MS = 10_000;
 const MAX_SNAPSHOT_ENTRIES = 500;
-const SCREENSHOT_TMP_DIR = path.join(os.tmpdir(), "paseo-ax-computer-use");
 const MAX_CACHED_SCREENSHOTS = 30;
 
 interface CachedAppEntry {
@@ -44,6 +43,7 @@ interface SnapshotRecord {
 interface ScreenshotRecord {
   timestampMs: number;
   windowId: number | null;
+  windowIndex: number | null;
   width: number;
   height: number;
 }
@@ -247,15 +247,17 @@ function execHelper(
           signal,
         },
         (error, stdout, stderr) => {
-          const parsed = parseJsonWithFallback(stdout ?? "");
-          if (parsed) {
-            resolve(parsed);
-            return;
+          const errCode = (error as NodeJS.ErrnoException | null)?.code;
+          const errSignal = (error as { signal?: string | null } | null)?.signal ?? null;
+          const wasKilled = Boolean((error as { killed?: boolean } | null)?.killed);
+          if (errCode === "ENOENT" || errCode === "EACCES") {
+            invalidateBinaryCache();
           }
 
-          const errCode = (error as NodeJS.ErrnoException | null)?.code;
-          if (errCode === "ENOENT") {
-            invalidateBinaryCache();
+          const parsed = parseJsonWithFallback(stdout ?? "");
+          if (parsed && (!errSignal || parsed.ok === false)) {
+            resolve(parsed);
+            return;
           }
 
           let errorCode = error ? "HELPER_EXEC_FAILED" : "INVALID_HELPER_OUTPUT";
@@ -264,12 +266,20 @@ function execHelper(
               errorCode = "ABORTED";
             } else if (errCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
               errorCode = "OUTPUT_TOO_LARGE";
-            } else if ((error as { killed?: boolean }).killed) {
+            } else if (wasKilled) {
               errorCode = "HELPER_TIMEOUT";
+            } else if (errSignal) {
+              errorCode = "HELPER_CRASHED";
             }
           }
 
-          const details = [error?.message, (stderr ?? "").trim()].filter(Boolean).join(" | ");
+          const details = [
+            errSignal && !wasKilled ? `signal=${errSignal}` : "",
+            error?.message,
+            (stderr ?? "").trim(),
+          ]
+            .filter(Boolean)
+            .join(" | ");
           resolve({
             ok: false,
             errorCode,
@@ -340,13 +350,65 @@ function checkWarmPidSecurityPolicy(
     : { blocked: false, reason: null, appName: cached.name, bundleId: cached.bundleId };
 }
 
+function getAllowedTempRoots(): string[] {
+  const roots = new Set<string>();
+  try {
+    roots.add(fs.realpathSync(os.tmpdir()));
+  } catch {
+    roots.add(path.resolve(os.tmpdir()));
+  }
+  if (fs.existsSync("/tmp")) {
+    try {
+      roots.add(fs.realpathSync("/tmp"));
+    } catch {
+      roots.add("/tmp");
+    }
+  }
+  return Array.from(roots);
+}
+
+function isInsideRoot(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function resolveDefaultScreenshotDir(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const dirName = uid !== null ? `paseo-ax-computer-use-${uid}` : "paseo-ax-computer-use";
+  // Prefer /tmp/<dirName> so Paseo Inline UI Image(outputPath) can read screenshots directly
+  if (fs.existsSync("/tmp")) {
+    const candidate = path.join("/tmp", dirName);
+    try {
+      fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+      const stat = fs.lstatSync(candidate);
+      if (stat.isDirectory() && !stat.isSymbolicLink() && (uid === null || stat.uid === uid)) {
+        try {
+          fs.chmodSync(candidate, 0o700);
+        } catch {
+          // ignore chmod error
+        }
+        return candidate;
+      }
+    } catch {
+      // fall through to os.tmpdir()
+    }
+  }
+  const fallback = path.join(fs.realpathSync(os.tmpdir()), dirName);
+  try {
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
 function resolveSafeScreenshotPath(
   pid: number,
   ext: string,
   requestedOutputPath?: string,
-): { ok: true; targetPath: string; isDefault: boolean } | { ok: false; message: string } {
-  const realTmpRoot = fs.realpathSync(os.tmpdir());
-  const defaultDir = path.join(realTmpRoot, "paseo-ax-computer-use");
+): { ok: true; targetPath: string; isDefault: boolean; defaultDir: string } | { ok: false; message: string } {
+  const allowedRoots = getAllowedTempRoots();
+  const defaultDir = resolveDefaultScreenshotDir();
 
   if (!requestedOutputPath || !requestedOutputPath.trim()) {
     const rand = crypto.randomUUID().slice(0, 8);
@@ -354,6 +416,7 @@ function resolveSafeScreenshotPath(
       ok: true,
       targetPath: path.join(defaultDir, `shot-${pid}-${Date.now()}-${rand}.${ext}`),
       isDefault: true,
+      defaultDir,
     };
   }
 
@@ -378,27 +441,56 @@ function resolveSafeScreenshotPath(
   }
 
   const canonicalTarget = path.join(canonicalParent, path.basename(resolved));
-  const relToTmp = path.relative(realTmpRoot, canonicalTarget);
-  if (relToTmp.startsWith("..") || path.isAbsolute(relToTmp) || relToTmp.length === 0) {
+  if (!allowedRoots.some((root) => isInsideRoot(canonicalTarget, root))) {
     return {
       ok: false,
-      message: `outputPath must stay inside temporary directory (${realTmpRoot}). Refusing to write to: ${canonicalTarget}`,
+      message: `outputPath must stay inside a temporary directory (${allowedRoots.join(" or ")}). Refusing to write to: ${canonicalTarget}`,
     };
   }
 
-  return { ok: true, targetPath: canonicalTarget, isDefault: false };
+  try {
+    const existing = fs.lstatSync(canonicalTarget);
+    if (existing.isSymbolicLink()) {
+      return {
+        ok: false,
+        message: `outputPath must not be a symbolic link: ${canonicalTarget}`,
+      };
+    }
+    if (existing.isDirectory()) {
+      return {
+        ok: false,
+        message: `outputPath must be a file path, not a directory: ${canonicalTarget}`,
+      };
+    }
+  } catch {
+    // Target does not exist yet; safe to create.
+  }
+
+  let returnPath = canonicalTarget;
+  if (fs.existsSync("/tmp")) {
+    try {
+      const realSlashTmp = fs.realpathSync("/tmp");
+      if (realSlashTmp !== "/tmp" && isInsideRoot(canonicalTarget, realSlashTmp)) {
+        returnPath = path.join("/tmp", path.relative(realSlashTmp, canonicalTarget));
+      }
+    } catch {
+      // keep canonicalTarget
+    }
+  }
+
+  return { ok: true, targetPath: returnPath, isDefault: false, defaultDir };
 }
 
-function pruneOldScreenshots() {
+function pruneOldScreenshots(dir: string) {
   try {
-    if (!fs.existsSync(SCREENSHOT_TMP_DIR)) return;
+    if (!fs.existsSync(dir)) return;
     const entries = fs
-      .readdirSync(SCREENSHOT_TMP_DIR)
+      .readdirSync(dir)
       .map((name) => {
-        const fullPath = path.join(SCREENSHOT_TMP_DIR, name);
+        const fullPath = path.join(dir, name);
         try {
-          const stat = fs.statSync(fullPath);
-          return stat.isFile() ? { fullPath, mtimeMs: stat.mtimeMs } : null;
+          const stat = fs.lstatSync(fullPath);
+          return stat.isFile() && !stat.isSymbolicLink() ? { fullPath, mtimeMs: stat.mtimeMs } : null;
         } catch {
           return null;
         }
@@ -418,7 +510,7 @@ function pruneOldScreenshots() {
   }
 }
 
-export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefinition[] {
+export function createAxAgentTools(getSettings: () => AxSettings | Promise<AxSettings>): AgentToolDefinition[] {
   const axListAppsTool = defineAgentTool({
     name: "ax_list_apps",
     title: "AX List Apps",
@@ -431,7 +523,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         .describe("Include accessory/menu-bar apps in addition to regular desktop apps."),
     }),
     async execute({ includeAccessory }, { signal }) {
-      const values = getSettings();
+      const values = await getSettings();
       const extraPolicy = buildExtraPolicy(values);
       const args = ["list-apps"];
       if (includeAccessory) {
@@ -475,7 +567,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         .describe("Include non-interactive structural nodes in addition to interactive controls."),
     }),
     async execute({ pid, windowId, windowIndex, maxDepth, maxNodes, includeAll }, { agent, signal }) {
-      const values = getSettings();
+      const values = await getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
@@ -568,7 +660,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       { pid, index, type, value, deltaX, deltaY, verifyDelayMs, windowId, windowIndex },
       { agent, signal },
     ) {
-      const values = getSettings();
+      const values = await getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
@@ -657,7 +749,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
         .describe("Optional output path inside OS temp directory; defaults to /tmp/paseo-ax-computer-use/shot-<pid>-<ts>-<id>.<ext>."),
     }),
     async execute({ pid, maxWidth, quality, format, windowId, windowIndex, outputPath }, { agent, signal }) {
-      const values = getSettings();
+      const values = await getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
@@ -719,9 +811,11 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       const now = Date.now();
       pruneExpiredSnapshots(now);
       const actualWid = typeof res.windowId === "number" ? res.windowId : (windowId ?? null);
+      const actualWinIdx = typeof res.windowIndex === "number" ? res.windowIndex : (windowIndex ?? null);
       const shotRec: ScreenshotRecord = {
         timestampMs: now,
         windowId: actualWid,
+        windowIndex: actualWinIdx,
         width: typeof res.width === "number" ? res.width : 0,
         height: typeof res.height === "number" ? res.height : 0,
       };
@@ -729,9 +823,12 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       if (actualWid !== null) {
         lastScreenshotBySessionPid.set(`${agent.id}:${pid}:wid:${actualWid}`, shotRec);
       }
+      if (actualWinIdx !== null) {
+        lastScreenshotBySessionPid.set(`${agent.id}:${pid}:win:${actualWinIdx}`, shotRec);
+      }
 
       if (safePath.isDefault) {
-        pruneOldScreenshots();
+        pruneOldScreenshots(safePath.defaultDir);
       }
 
       return toolResult(
@@ -830,7 +927,7 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       },
       { agent, signal },
     ) {
-      const values = getSettings();
+      const values = await getSettings();
       const sec = checkWarmPidSecurityPolicy(pid, values);
       if (sec.blocked) {
         return toolResult(
@@ -855,14 +952,20 @@ export function createAxAgentTools(getSettings: () => AxSettings): AgentToolDefi
       const shotKey =
         windowId !== undefined
           ? `${agent.id}:${pid}:wid:${windowId}`
-          : `${agent.id}:${pid}`;
-      const lastShot =
-        lastScreenshotBySessionPid.get(shotKey) ?? lastScreenshotBySessionPid.get(`${agent.id}:${pid}`);
+          : windowIndex !== undefined
+            ? `${agent.id}:${pid}:win:${windowIndex}`
+            : `${agent.id}:${pid}`;
+      const lastShot = lastScreenshotBySessionPid.get(shotKey);
 
       if (isPointerAction && values.requireScreenshotBeforeVirtualInput) {
         const ageMs = lastShot ? now - lastShot.timestampMs : Number.POSITIVE_INFINITY;
         if (!lastShot || ageMs > SNAPSHOT_TTL_MS) {
-          const winHint = windowId !== undefined ? `, windowId=${windowId}` : "";
+          const winHint =
+            windowId !== undefined
+              ? `, windowId=${windowId}`
+              : windowIndex !== undefined
+                ? `, windowIndex=${windowIndex}`
+                : "";
           return toolResult(
             {
               ok: false,
