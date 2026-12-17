@@ -577,7 +577,7 @@ func blockedReasonForApp(
 
 func currentMousePoint() -> PointJSON {
     let pt = NSEvent.mouseLocation
-    return PointJSON(x: (pt.x * 100).rounded() / 100, y: (pt.y * 100).rounded() / 100)
+    return PointJSON(x: (Double(pt.x) * 100.0).rounded() / 100.0, y: (Double(pt.y) * 100.0).rounded() / 100.0)
 }
 
 func pointsEqual(_ a: PointJSON, _ b: PointJSON) -> Bool {
@@ -3480,8 +3480,8 @@ func runVirtualInput(flags: Set<String>, options: [String: String]) async -> Nev
         windowFrame: winInfo.frame,
         actionType: actionType,
         coordinateSpace: isPointerAction ? coordSpaceRaw : nil,
-        resolvedLocalPoint: localPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
-        resolvedScreenPoint: screenPt.map { PointJSON(x: ($0.x * 10).rounded() / 10, y: ($0.y * 10).rounded() / 10) },
+        resolvedLocalPoint: localPt.map { PointJSON(x: (Double($0.x) * 10.0).rounded() / 10.0, y: (Double($0.y) * 10.0).rounded() / 10.0) },
+        resolvedScreenPoint: screenPt.map { PointJSON(x: (Double($0.x) * 10.0).rounded() / 10.0, y: (Double($0.y) * 10.0).rounded() / 10.0) },
         verifyDelayMs: verifyDelayMs,
         verified: verified,
         imageChanged: imageChanged,
